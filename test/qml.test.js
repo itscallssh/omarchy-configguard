@@ -35,5 +35,11 @@ const svc = fs.readFileSync(path.join(dir, "Service.qml"), "utf8")
 if (/"(?:bash|sh)",\s*"-c"/.test(svc)) fail("Service runs a shell")
 for (const m of svc.matchAll(/command:\s*\[([^\]]*)\]/g)) if (!/root\.helper/.test(m[1])) fail("Service command not the helper: " + m[1])
 for (const m of svc.matchAll(/q\.push\(\[\s*"([^"]+)"/g)) if (m[1] !== "omarchy-notification-send") fail("unexpected command " + m[1])
+// the one other program: Omarchy's floating terminal for the sudo step, and
+// only ever to run the helper (quoted) with checked arguments
+const term = [...svc.matchAll(/"omarchy-launch-floating-terminal-with-presentation"[^\n]*/g)].map(m => m[0])
+if (term.length !== 1 || !/quoted\(root\.helper\) \+ " " \+ args\]/.test(term[0])) fail("terminal launched other than with the helper: " + term)
+if (!/function launchTerminal\(args\) \{\n\s+if \(String\(root\.helper\)\.indexOf\("'"\) !== -1 \|\| !\/\^\[a-z-\]\+/.test(svc)) fail("launchTerminal doesn't check its arguments")
+if (/"sudo"/.test(svc)) fail("the panel never runs sudo itself")
 if (bad) process.exit(1)
 console.log(`qml: ${files.length} files keep the shell's rules`)

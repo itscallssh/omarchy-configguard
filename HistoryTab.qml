@@ -98,8 +98,15 @@ Column {
               color: tab.dim
               maximumLineCount: 2
               elide: Text.ElideRight
-              text: tab.ui ? (ev.modelData.files || []).map(function(f) { return tab.ui.ltr(f) }).join(", ")
-                    + (ev.modelData.undone ? "  \u00b7  " + tab.ui.tr("history.undone") : "") : ""
+              text: {
+                if (!tab.ui) return ""
+                var m = ev.modelData
+                var line = (m.moves || m.system)
+                    ? tab.ui.fmt("history.cleanLine", tab.ui.num((m.files || []).length), tab.ui.num(m.moves || 0))
+                      + (m.system ? "  \u00b7  " + tab.ui.fmt("history.sysPart", tab.ui.num(m.counts && m.counts.system ? m.counts.system : 0)) : "")
+                    : (m.files || []).map(function(f) { return tab.ui.ltr(f) }).join(", ")
+                return line + (m.undone ? "  \u00b7  " + tab.ui.tr("history.undone") : "")
+              }
             }
           }
         }

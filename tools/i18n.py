@@ -275,6 +275,10 @@ S = [
     ("history.action.healthy", "Back to healthy", "برگشت به نسخه‌ی سالم"),
     ("history.action.merge", "Added Omarchy's change", "افزودن تغییر Omarchy"),
     ("history.action.move", "Moved aside", "منتقل شد"),
+    ("history.action.clean", "Full clean", "پاک‌سازی کامل"),
+    ("history.action.system", "System files", "فایل‌های سیستمی"),
+    ("history.cleanLine", "%1 reset · %2 moved aside", "%1 بازنشانی · %2 کنار گذاشته"),
+    ("history.sysPart", "system files: %1", "فایل‌های سیستمی: %1"),
     ("history.undone", "undone", "واگرد شده"),
     ("history.healthy", "Healthy versions", "نسخه‌های سالم"),
     ("history.healthyHow", "Each time Hyprland or the bar reads these cleanly, that version is kept (the last 20).",
@@ -287,6 +291,109 @@ S = [
     ("notify.broken.title", "Hyprland can't read your config", "Hyprland نمی‌تواند پیکربندی شما را بخواند"),
     ("notify.broken.body", "Click to see what's wrong and go back to the last healthy version.", "کلیک کنید تا ببینید چه شده و به آخرین نسخه‌ی سالم برگردید."),
     ("notify.shell.title", "The bar can't read shell.json", "نوار نمی‌تواند shell.json را بخواند"),
+    # full clean
+    ("action.back", "Back", "بازگشت"),
+    ("list.sep", ", ", "، "),
+    ("clean.entry.title", "Full clean", "پاک‌سازی کامل"),
+    ("clean.entry.text", "Back to a fresh Omarchy: every config it ships, your extra files, third-party plugins and what it keeps in ~/.local. Nothing is deleted, and one Undo puts it all back.",
+     "برگشت به یک Omarchy تازه: همه‌ی پیکربندی‌هایش، فایل‌های اضافه‌ی شما، افزونه‌های دیگران و آنچه در ‎~/.local‎ نگه می‌دارد. چیزی پاک نمی‌شود و یک واگرد همه را برمی‌گرداند."),
+    ("clean.entry.button", "Full clean…", "پاک‌سازی کامل…"),
+    ("clean.title", "Full clean", "پاک‌سازی کامل"),
+    ("clean.sub", "Back to a fresh Omarchy without losing anything. What goes is moved aside, every reset keeps a restore point, and one Undo puts it all back. Your secrets, git identity and monitors.lua stay.",
+     "برگشت به یک Omarchy تازه بدون از دست دادن چیزی. آنچه کنار می‌رود فقط جابه‌جا می‌شود، هر بازنشانی نقطه‌ی بازیابی دارد و یک واگرد همه را برمی‌گرداند. رمزها، هویت git و monitors.lua شما می‌مانند."),
+    ("clean.looking", "Looking at what's there…", "در حال دیدن آنچه هست…"),
+    ("clean.g.config", "Omarchy's configs in ~/.config", "پیکربندی‌های Omarchy در ‎~/.config"),
+    ("clean.d.config", "Reset whole to Omarchy's defaults.", "کامل به پیش‌فرض‌های Omarchy برمی‌گردند."),
+    ("clean.g.extras", "Your files in Omarchy's folders", "فایل‌های شما در پوشه‌های Omarchy"),
+    ("clean.d.extras", "Hooks, templates, themes and files you added: moved aside.", "هوک‌ها، قالب‌ها، تم‌ها و فایل‌هایی که اضافه کرده‌اید کنار گذاشته می‌شوند."),
+    ("clean.g.plugins", "Third-party plugins", "افزونه‌های دیگران"),
+    ("clean.d.plugins", "Taken off the bar the way Omarchy disables them, then moved aside. Config Guard stays.",
+     "همان‌طور که Omarchy غیرفعالشان می‌کند از نوار برداشته و بعد کنار گذاشته می‌شوند. نگهبان پیکربندی می‌ماند."),
+    ("clean.g.local", "Omarchy's files in ~/.local", "فایل‌های Omarchy در ‎~/.local"),
+    ("clean.d.local", "Its launchers, Nautilus extensions and Hyprland toggles, back as shipped.",
+     "میان‌برها، افزونه‌های Nautilus و کلیدهای Hyprland آن، همان‌طور که همراهش آمده‌اند."),
+    ("clean.g.launchers", "Web apps and TUIs you added", "وب‌اپ‌ها و TUIهایی که اضافه کرده‌اید"),
+    ("clean.d.launchers", "Launchers you made with Omarchy's installers, with their icons: moved aside.",
+     "میان‌برهایی که با نصب‌کننده‌های Omarchy ساخته‌اید، همراه آیکن‌هایشان کنار گذاشته می‌شوند."),
+    ("clean.none", "none", "هیچ"),
+    ("clean.more", {"one": "+%1 more", "other": "+%1 more"}, {"one": "و %1 مورد دیگر", "other": "و %1 مورد دیگر"}),
+    ("clean.morePkgs", {"one": "+%1 more package", "other": "+%1 more packages"}, {"one": "و %1 بسته‌ی دیگر", "other": "و %1 بسته‌ی دیگر"}),
+    ("clean.verb.reset", "Reset", "بازنشانی"),
+    ("clean.verb.restore", "Put back", "برگرداندن"),
+    ("clean.verb.move", "Move aside", "کنار گذاشتن"),
+    ("clean.verb.disable", "Disable", "غیرفعال‌سازی"),
+    ("clean.verb.off", "Turn off", "خاموش کردن"),
+    ("clean.shell", "shell.json goes back to Omarchy's bar; Config Guard keeps its place.", "نوار در shell.json به نوار Omarchy برمی‌گردد؛ نگهبان پیکربندی جایش را نگه می‌دارد."),
+    ("clean.shellPlugins", {"one": "shell.json: %1 plugin comes off the bar; Config Guard keeps its place.",
+                            "other": "shell.json: %1 plugins come off the bar; Config Guard keeps its place."},
+     {"one": "%1 افزونه در shell.json از نوار برداشته می‌شود؛ نگهبان پیکربندی جایش را نگه می‌دارد.",
+      "other": "%1 افزونه در shell.json از نوار برداشته می‌شوند؛ نگهبان پیکربندی جایش را نگه می‌دارد."}),
+    ("clean.kept", "Kept:", "می‌ماند:"),
+    ("clean.why.guarded", "reset it on its own", "جداگانه بازنشانی‌اش کنید"),
+    ("clean.why.required", "your Hyprland config loads it", "پیکربندی Hyprland شما آن را بار می‌کند"),
+    ("clean.why.theme-in-use", "the theme you use", "تمی که استفاده می‌کنید"),
+    ("clean.why.linked", "a symlink", "پیوند نمادین"),
+    ("clean.why.blocked", "path blocked", "مسیر بسته است"),
+    ("clean.why.unreadable", "can't be read", "خوانده نمی‌شود"),
+    ("clean.alone", "Left alone:", "دست‌نخورده:"),
+    ("clean.alone.apps", {"one": "%1 launcher from other apps", "other": "%1 launchers from other apps"},
+     {"one": "%1 میان‌بر از برنامه‌های دیگر", "other": "%1 میان‌بر از برنامه‌های دیگر"}),
+    ("clean.alone.bin", {"one": "%1 program in ~/.local/bin", "other": "%1 programs in ~/.local/bin"},
+     {"one": "%1 برنامه در ‎~/.local/bin", "other": "%1 برنامه در ‎~/.local/bin"}),
+    ("clean.alone.toggles", {"one": "%1 setting Omarchy's commands wrote", "other": "%1 settings Omarchy's commands wrote"},
+     {"one": "%1 تنظیم که فرمان‌های Omarchy نوشته‌اند", "other": "%1 تنظیم که فرمان‌های Omarchy نوشته‌اند"}),
+    ("clean.alone.state", "Omarchy's own state (migrations, theme)", "وضعیت خود Omarchy (مهاجرت‌ها، تم)"),
+    ("clean.sys.title", "System files", "فایل‌های سیستمی"),
+    ("clean.sys.sudo", "needs your password", "رمز شما لازم است"),
+    ("clean.sys.warn", "Puts back files pacman installed (in /usr/bin, /usr/lib, /usr/share/omarchy and more) exactly as your installed version shipped them, from Config Guard's kept copy or the pacman cache, after checking every file against pacman's record. Your edited copies are saved for Undo. A terminal opens for sudo.",
+     "فایل‌هایی را که pacman نصب کرده (در ‎/usr/bin‎، ‎/usr/lib‎، ‎/usr/share/omarchy‎ و جاهای دیگر) دقیقاً همان‌طور که نسخه‌ی نصب‌شده‌ی شما آورده بود از نسخه‌ی نگه‌داشته‌ی نگهبان پیکربندی یا حافظه‌ی pacman برمی‌گرداند، بعد از اینکه هر فایل با سابقه‌ی pacman مقایسه شد. نسخه‌های ویرایش‌شده‌ی شما برای واگرد نگه داشته می‌شوند. برای sudo یک ترمینال باز می‌شود."),
+    ("clean.sys.checking", "Checking system files…", "در حال بررسی فایل‌های سیستمی…"),
+    ("clean.sys.progress", "Checking packages: %1 of %2", "بررسی بسته‌ها: %1 از %2"),
+    ("clean.sys.scanned", "%1 packages, %2 files checked.", "%1 بسته و %2 فایل بررسی شد."),
+    ("clean.sys.allGood", "Every file matches its package.", "همه‌ی فایل‌ها با بسته‌شان یکی‌اند."),
+    ("clean.sys.differ", {"one": "%1 package differs:", "other": "%1 packages differ:"}, {"one": "%1 بسته فرق دارد:", "other": "%1 بسته فرق دارند:"}),
+    ("count.sysFiles", {"one": "%1 file", "other": "%1 files"}, {"one": "%1 فایل", "other": "%1 فایل"}),
+    ("clean.sys.notCached", "not in the cache", "در حافظه نیست"),
+    ("clean.sys.added", "%1 you added to %2: moved aside.", "%1 که به %2 اضافه کرده‌اید کنار گذاشته می‌شود."),
+    ("clean.sys.dev", "Your Omarchy checkout: %1 back to its HEAD %2 (git, local).", "نسخه‌ی توسعه‌ی Omarchy شما: %1 به HEAD خودش %2 برمی‌گردد (git، محلی)."),
+    ("clean.sys.etc", "Also config files in /etc that you edited. Off by default: these are usually your own settings.",
+     "فایل‌های پیکربندی ‎/etc‎ که ویرایش کرده‌اید هم. به‌طور پیش‌فرض خاموش است: این‌ها معمولاً تنظیمات خود شما هستند."),
+    ("clean.sys.uncached", "Not in the pacman cache, so it can't be put back offline: %1. Reinstalling downloads the repository's version, which may be newer.",
+     "در حافظه‌ی pacman نیست، پس بدون اینترنت برنمی‌گردد: %1. نصب دوباره نسخه‌ی مخزن را دانلود می‌کند که شاید جدیدتر باشد."),
+    ("clean.sys.kept", "Kept for restoring offline, even after the pacman cache is cleaned: %1 (%2).",
+     "برای برگرداندن بدون اینترنت نگه داشته شده، حتی اگر حافظه‌ی pacman پاک شود: %1 (%2)."),
+    ("clean.sys.keptNone", "Omarchy's own packages aren't kept yet (they weren't in the pacman cache), so putting their files back needs the cache or the network.",
+     "بسته‌های خود Omarchy هنوز نگه داشته نشده‌اند (در حافظه‌ی pacman نبودند)؛ پس برگرداندن فایل‌هایشان حافظه یا اینترنت می‌خواهد."),
+    ("size.mb", "%1 MB", "%1 مگابایت"),
+    ("clean.sys.reinstall", "Reinstall from the network…", "نصب دوباره از اینترنت…"),
+    ("clean.sys.deep", "Check every byte (slower)", "بررسی بایت‌به‌بایت (کندتر)"),
+    ("clean.safe", "Nothing is deleted. One Undo puts it all back.", "چیزی پاک نمی‌شود. یک واگرد همه را برمی‌گرداند."),
+    ("clean.nothing", "Nothing to clean: this is already a fresh Omarchy.", "چیزی برای پاک‌سازی نیست: این همین حالا یک Omarchy تازه است."),
+    ("clean.button", {"one": "Clean %1 thing…", "other": "Clean %1 things…"}, {"one": "پاک‌سازی %1 مورد…", "other": "پاک‌سازی %1 مورد…"}),
+    ("clean.confirm.title", "Clean now?", "همین حالا پاک‌سازی شود؟"),
+    ("clean.confirm.undo", "A restore point is taken first; Undo puts every file back where it was.",
+     "اول یک نقطه‌ی بازیابی گرفته می‌شود؛ واگرد هر فایل را سر جایش برمی‌گرداند."),
+    ("clean.confirm.terminal", "Then a terminal opens for the system files: type your password there.",
+     "بعد برای فایل‌های سیستمی یک ترمینال باز می‌شود: رمزتان را آنجا وارد کنید."),
+    ("clean.confirm.go", "Clean", "پاک‌سازی"),
+    ("result.working.clean", "Cleaning…", "در حال پاک‌سازی…"),
+    ("result.working.system", "Checking the packages in the cache…", "در حال بررسی بسته‌های حافظه…"),
+    ("result.cleaned", "Cleaned: %1 reset, %2 moved aside.", "پاک‌سازی شد: %1 بازنشانی، %2 کنار گذاشته."),
+    ("result.sysWait", "Finish in the terminal: sudo asks for your password, then the files are put back.",
+     "در ترمینال تمامش کنید: sudo رمزتان را می‌پرسد و بعد فایل‌ها برمی‌گردند."),
+    ("result.sysUndoWait", "Finish in the terminal: sudo asks for your password to put your system files back.",
+     "در ترمینال تمامش کنید: sudo برای برگرداندن فایل‌های سیستمی شما رمزتان را می‌پرسد."),
+    ("result.sysDone", {"one": "Put back %1 system file exactly as its package shipped it.", "other": "Put back %1 system files exactly as their packages shipped them."},
+     {"one": "%1 فایل سیستمی دقیقاً همان‌طور که بسته‌اش آورده بود برگشت.", "other": "%1 فایل سیستمی دقیقاً همان‌طور که بسته‌هایشان آورده بودند برگشتند."}),
+    ("result.sysUndone", "Your system files are back.", "فایل‌های سیستمی شما برگشتند."),
+    ("result.sysNotCached", "The packages for those files aren't in the pacman cache. Reinstall them from the network, or leave them.",
+     "بسته‌های این فایل‌ها در حافظه‌ی pacman نیستند. از اینترنت دوباره نصبشان کنید یا رهایشان کنید."),
+    ("result.sysNothing", "No system file needed putting back.", "هیچ فایل سیستمی نیاز به برگشت نداشت."),
+    ("result.sysCancelled", "The system step was cancelled; nothing there changed.", "مرحله‌ی سیستمی لغو شد؛ آنجا چیزی تغییر نکرد."),
+    ("refused.exists", "Something else is already where it would go back; it was left alone.", "چیز دیگری همان‌جا هست که باید برمی‌گشت؛ دست نخورد."),
+    ("refused.needs-terminal", "This needs a terminal: sudo asks for your password there.", "این کار ترمینال می‌خواهد: sudo آنجا رمزتان را می‌پرسد."),
+    ("refused.copy-differs", "A copy across disks didn't match, so nothing was moved.", "رونوشت بین دو دیسک یکی نبود؛ پس چیزی جابه‌جا نشد."),
+    ("refused.tampered", "A file in the cached package doesn't match what pacman installed, so it wasn't used.", "فایلی در بسته‌ی حافظه با آنچه pacman نصب کرده یکی نیست؛ پس استفاده نشد."),
     ("notify.shell.body", "Bar changes aren't saved until it's fixed. Click to go back to the last healthy version.",
      "تا درست نشود تغییرات نوار ذخیره نمی‌شود. برای برگشت به آخرین نسخه‌ی سالم کلیک کنید."),
 ]
@@ -303,6 +410,17 @@ def rtl(s):
     return s
 
 
+ISO_KEYS = ("clean.", "result.sys", "history.", "refused.")
+PATH_RE = re.compile(r"\u200e?((?:~|\$[A-Z_]+)?/[A-Za-z0-9._/-]*[A-Za-z0-9_]|shell\.json|monitors\.lua)\u200e?")
+
+
+def isolate(s):
+    """Paths and file names inside Persian text, held left to right by a
+    left-to-right mark on each side (as the older strings do), so ~/.config
+    never turns into /.config~."""
+    return PATH_RE.sub(lambda m: "\u200e" + m.group(1) + "\u200e", s)
+
+
 def build():
     en, fa = {}, {}
     keys = set()
@@ -310,6 +428,8 @@ def build():
         assert k not in keys, "duplicate key " + k
         keys.add(k)
         en[k] = e
+        if k.startswith(ISO_KEYS) and not k.startswith("refused.") or k in ("refused.exists", "refused.needs-terminal", "refused.copy-differs", "refused.tampered"):
+            f = {c: isolate(v) for c, v in f.items()} if isinstance(f, dict) else isolate(f)
         if isinstance(f, dict):
             fa[k] = {c: rtl(v) for c, v in f.items()}
         else:

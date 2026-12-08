@@ -2,7 +2,7 @@
 
 Get back to Omarchy's defaults without losing what you want to keep, and get out of a broken Hyprland config in one click.
 
-Config Guard maps every config Omarchy ships against your `~/.config`, shows **a clear diff per file**, and resets **one file, one app or everything** while keeping the changes you tick, always with a restore point and one-click **Undo**. When Hyprland can't read your config it **explains the failing line in plain words** and takes you back to the last version that loaded cleanly. After an Omarchy update it notices when **a default you override has moved**, and can add Omarchy's change to your copy. It works from a text console too, and it never touches the network.
+Config Guard maps every config Omarchy ships against your `~/.config`, shows **a clear diff per file**, and resets **one file, one app or everything** while keeping the changes you tick, always with a restore point and one-click **Undo**. When Hyprland can't read your config it **explains the failing line in plain words** and takes you back to the last version that loaded cleanly. After an Omarchy update it notices when **a default you override has moved**, and can add Omarchy's change to your copy. **Full clean** takes a cluttered system back to a fresh Omarchy (configs, your extra files, third-party plugins, what Omarchy keeps in `~/.local`) without deleting anything, with one Undo; optionally it also puts back **system files** you edited or broke (in `/usr/bin`, `/usr/lib`, `/usr/share/omarchy`, …) exactly as your installed packages shipped them. It works from a text console too, and it never touches the network (the one exception is a package reinstall you start yourself, in a terminal).
 
 ![Config Guard](preview.png)
 
@@ -26,9 +26,47 @@ The sliders in the bar stay calm while your config is healthy. They show a red d
 - **After an Omarchy update**, a file you changed whose default Omarchy also changed is flagged: you see Omarchy's change next to yours, and **Add Omarchy's change to mine** merges it into your copy when the two don't touch the same lines. A copy that is just an older default you never edited is offered the new default.
 - Older defaults come from what's already on your machine: the defaults Config Guard saw before the update, the git history of `$OMARCHY_PATH` when it's a checkout, older Omarchy packages still in the pacman cache, and Omarchy's own table of earlier default hashes.
 
+## Full clean
+
+At the bottom of **Your changes**: back to a fresh Omarchy in one step. You see every group, its count and each thing it will do before anything happens, and each group has its own tick:
+
+| Group | Default | What happens |
+| --- | --- | --- |
+| Omarchy's configs in `~/.config` | on | Every config Omarchy ships, reset whole to its default (the same source `omarchy-refresh-config` copies from). Your secrets and git identity stay. `monitors.lua` keeps its own reset. |
+| Your files in Omarchy's folders | on | Files you added beside Omarchy's (`hypr`, terminals, `tmux`, `btop`, `git`…), your hooks (`~/.config/omarchy/hooks`, never the `.sample` files), template overrides (`themed`), menu extensions and themes you installed: **moved aside**. A Hyprland file your config still loads stays, and so does the theme you're using. |
+| Third-party plugins | on | Taken out of `shell.json` the way `omarchy plugin disable` does it (every bar section and `plugins[]`; a bar handed back; a clone's place given back to the built-in it was cloned from), then the folders (or links) in `~/.config/omarchy/plugins` are moved aside and the shell rescans. **Config Guard keeps itself**, with its place and settings. |
+| Omarchy's files in `~/.local` | on | What `/etc/skel` and Omarchy's commands put there: launchers in `~/.local/share/applications` back to Omarchy's copies (missing ones from your region's list put back, as `omarchy-refresh-applications` does), Nautilus extensions, and Hyprland toggles (the seeded flags back; flags you turned on, turned off). |
+| Web apps and TUIs you added | off | Launchers you made with `omarchy-webapp-install` / `omarchy-tui-install` (recognised the way `omarchy-webapp-remove-all` and `omarchy-tui-remove-all` do), with their icons: moved aside. |
+
+**Left alone, and listed:** launchers from other apps, everything in `~/.local/bin` (Omarchy ships nothing there), toggle files Omarchy's commands write (a disabled touchpad's name, monitor states), and Omarchy's own state in `~/.local/state/omarchy` (migrations, the current theme, markers), which a reset would break.
+
+**Nothing is deleted.** Moved things go to `~/.local/state/configguard/moved/<id>/` (with a `manifest.json` saying where each came from), by rename, so bytes, modes and times are untouched. Every reset file is in a restore point. **One Undo puts everything back**, byte for byte; it refuses (and changes nothing) when something you moved was changed meanwhile or something new sits where it would go back. If the cleaned config makes Hyprland report a new error, the whole clean is put back at once. A clean whose preview no longer matches what's on disk is refused: look again.
+
+### System files (unticked by default)
+
+A separate tick, with a warning, for the files pacman installed. Config Guard compares every installed package's files and folders with **pacman's own record** (`/var/lib/pacman/local/<pkg>-<version>/mtree`: sha256, size, mode, owner, link target) and lists what differs, grouped by package and version. Every kind of change is covered and put back:
+
+- changed content (an edited `default/hypr/hyprland.lua`, a replaced `bin` script);
+- a file replaced by a link, a link replaced by a file, a file turned into a folder, a folder turned into a file;
+- changed mode or owner, of files and folders;
+- deleted files and folders;
+- **new things nobody owns inside `/usr/share/omarchy`** (files, links, whole folders, a stray `__pycache__`): moved aside into the backup, never deleted, found at their top (a new folder is one entry).
+
+Afterwards the folder is byte-exact the installed packages (content, modes, owners, link targets, file times), and Undo puts your version back the same way, folders and links included. The check is fast (size, mtime, type and mode first; a file is hashed only when one of those differs, about 1 s per 100,000 files); **Check every byte** hashes everything.
+
+Putting files back:
+
+- comes **offline from the exact installed version's package**, looked for first in **Config Guard's own kept copies**, then in the pacman cache (`CacheDir` from `pacman.conf`), read with `bsdtar`. Every extracted file's sha256 is checked against pacman's record before anything is written (and again after it is copied into place); a package that doesn't match, or isn't that version, is refused.
+- **Kept copies:** on first run and after every Omarchy update, Config Guard copies the installed `omarchy` and `omarchy-settings` packages (or their `-dev` twins) from the pacman cache into `~/.local/state/configguard/packages`, after checking that every file in them matches pacman's record, so a restore still works after `paccache -r` or `pacman -Sc`. Only the installed and the previous version are kept, and the panel shows the disk use. Nothing else is copied: other packages (`coreutils` for `/usr/bin/ls`, say) come from the pacman cache or, when it's gone, the network fallback below. As root, a kept copy is unpacked as you, never as root.
+- needs root, so it runs the way Omarchy runs its own privileged commands: a floating terminal opens (`omarchy-launch-floating-terminal-with-presentation`), shows the list, asks, and `sudo` asks for your password. The root part is a small separate script (`system-helper`, about 1000 lines, standard library) that only writes the files of that verified list. It reads pacman's record and extracts the package itself, refuses anything that changed since you looked, and copies your edited files to `~/.local/state/configguard/system/<id>/backup` first, so **Undo puts them back** (Undo opens the terminal again).
+- never touches files that describe this machine (`/etc/passwd`, `fstab`, `hostname`, `sudoers`, `pacman.conf`, `mkinitcpio.conf`, PAM, boot…), and recognises the `/etc` files Omarchy itself replaces (`etc-overrides`) as Omarchy's settings, not your edits.
+- leaves `/etc` files pacman treats as yours to edit (`backup=` in the package) alone unless you tick **Also config files in /etc that you edited**.
+- when a needed package **isn't in the cache**, says which, and offers **Reinstall from the network…** (`pacman -S`, which installs the repository's version: it may be newer). That only runs in the terminal after you say yes there; Config Guard never does it on its own.
+- on a dev checkout (`omarchy dev link`), puts the checkout's changed files back to its own `HEAD` with git, locally, and leaves untracked files alone.
+
 ## History
 
-Every change Config Guard made (reset, go back, merge, undo), newest first, with **Undo** on the latest; and which Hyprland files have healthy versions to go back to.
+Every change Config Guard made (reset, go back, merge, full clean, system files, undo), newest first, with **Undo** on the latest; and which Hyprland files have healthy versions to go back to.
 
 ## If Hyprland won't start
 
@@ -51,9 +89,14 @@ config-guard undo                            # undo the last change (or: undo <r
 config-guard healthy-restore hypr/bindings.lua          # back to the last version Hyprland loaded cleanly
 config-guard history hypr/bindings.lua       # the healthy versions kept for that file
 config-guard merge tmux/tmux.conf            # add Omarchy's newer default to your copy
+config-guard clean --dry-run                 # what a full clean would do (default groups), change nothing
+config-guard clean --groups plugins,extras   # only those groups (config, extras, plugins, local, launchers, or none)
+config-guard clean --system                  # and the system files (asks for sudo in this terminal)
+config-guard system-check [--deep]           # every package's files against pacman's record
+config-guard system-reinstall vim            # the network fallback for a package that isn't cached
 ```
 
-A reset asks before writing (`--yes` skips the question). `monitors.lua` is never part of an app or `all` reset; on its own it needs `--confirm-monitors` or a separate yes. Exit codes: 0 done, 1 nothing done (no, usage), 2 Hyprland or the bar can't read the config / Hyprland refused the result, 3 refused (the reason is printed).
+A reset or clean asks before writing (`--yes` skips the question; with no terminal and no `--yes` nothing is done, and a piped "y" is not a yes). The system step always asks again in the terminal, and `sudo` asks for your password. `monitors.lua` is never part of an app or `all` reset; on its own it needs `--confirm-monitors` or a separate yes. Exit codes: 0 done, 1 nothing done (no, usage), 2 Hyprland or the bar can't read the config / Hyprland refused the result, 3 refused (the reason is printed).
 
 The `config-guard` command is added by **Make it a command** in the panel's Health tab (a link in `~/.local/bin`). Without it, run the helper directly:
 
@@ -89,18 +132,19 @@ In the panel: `r` check again; `u` undo the last change; `↑` `↓` (or `k` `j`
 
 ## Safety
 
-- **Offline.** The defaults come from `$OMARCHY_PATH/config` (what `omarchy-refresh-config` copies from), falling back to `/etc/skel/.config` (what `omarchy-reinstall-configs` copies from). Nothing is downloaded; the helper imports no network module and runs no `git fetch` or `pull`.
-- **No sudo.** It only writes inside `~/.config` and its own `~/.local/state/configguard`, as you.
+- **Offline.** Only `config-guard system-reinstall`, which you run (or start from the panel) and confirm in a terminal, downloads anything. The defaults come from `$OMARCHY_PATH/config` (what `omarchy-refresh-config` copies from), falling back to `/etc/skel/.config` (what `omarchy-reinstall-configs` copies from). Nothing is downloaded; the helper imports no network module and runs no `git fetch` or `pull`.
+- **sudo only for system files, only in a terminal you see.** Everything else is written as you, inside `~/.config`, `~/.local` (full clean) and its own `~/.local/state/configguard`. The panel never runs sudo; the system step opens a terminal where you read the list and type your password.
 - **Backups and restore points.** Every file it replaces is kept beside it as `<file>.bak.<epoch>` (Omarchy's own backup style, never overwriting an existing one), and every action is a restore point under `~/.local/state/configguard` that Undo puts back exactly (the last 30 are kept).
 - **Never through symlinks.** A file or folder that is a link (your dotfiles, a theme) is shown as linked and never written, reset, merged or opened for editing.
 - **`monitors.lua` only on an explicit yes.** A wrong monitor layout can leave a screen dark, so it is left out of app and "everything" resets and asks again on its own.
-- **Never deletes your own files.** Files Omarchy doesn't ship are listed as yours and left alone; **Move aside** (only when you press it) moves one into `~/.local/state/configguard/moved`, and Undo brings it back.
+- **Never deletes your own files.** Files Omarchy doesn't ship are listed as yours; **Move aside** or **Full clean** (only when you choose it) moves them into `~/.local/state/configguard/moved`, and Undo brings them back. Restore points holding moved or system files are never pruned automatically.
 - **Hyprland checks every write to its config.** After writing Hyprland files, Config Guard asks Hyprland to read the config again (a reload in your session, `--verify-config` at a console). If the result adds an error, every file of that step is put back as it was and you're told why.
 - **Nothing half-done.** A step that writes several files checks all of them first; if any changed since you looked, it writes none. Only one Config Guard writes at a time.
 
 ## What it never touches
 
-- Anything outside `~/.config` (and its own state folder): not `$OMARCHY_PATH`, not `/etc`, not packages.
+- Anything outside `~/.config`, unless you choose Full clean (`~/.local`, as listed above) or its System files tick (package files, after the terminal asks you).
+- Files that describe this machine (users, disks, hostname, boot, sudo, pacman's own setup), even with System files ticked.
 - Files reached through a symlink, and Chromium's `Preferences` (Chromium rewrites it itself).
 - Your secrets and git identity lines, in any reset.
 - Your own files beside Omarchy's, unless you press Move aside on one.
@@ -114,6 +158,8 @@ Everything stays on your machine. Config Guard sends nothing anywhere, keeps no 
 ```bash
 node test/run.js
 ```
+
+The Full clean and System files tests run on a fake home and a fake system root: a pacman database written the way pacman writes it (desc, files, gzip mtree), and real `.pkg.tar.zst` packages in a fake cache. They have not yet been run on a real Omarchy install with a real pacman database, cache and `sudo`.
 
 ## License
 

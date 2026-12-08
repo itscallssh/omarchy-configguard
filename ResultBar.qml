@@ -22,12 +22,27 @@ Rectangle {
     var n = (list || []).map(function(x) { return ui.fileName(x) })
     return n.length > 3 ? n.slice(0, 3).join(", ") + " +" + ui.num(n.length - 3) : n.join(", ")
   }
+  function cleaned(c) {
+    if (!c || !c.ok) return ""
+    var w = (c.written || []).length, m = (c.moved || []).length
+    return ui.fmt("result.cleaned", ui.num(w), ui.num(m))
+  }
   readonly property string message: {
     if (!ui) return ""
     if (working) return ui.tr("result.working." + (service.actionKind || "reset"))
     if (!r) return ""
+    if (r.kind === "system-wait") return (r.clean ? cleaned(r.clean) + "\n" : "") + ui.tr(r.undo ? "result.sysUndoWait" : "result.sysWait")
+    if (r.kind === "system") {
+      if (r.ok) return ui.trn("result.sysDone", r.restored || 0)
+      var head = r.clean ? cleaned(r.clean) + "\n" : ""
+      if (r.error === "not-cached") return head + ui.tr("result.sysNotCached")
+      if (r.error === "nothing") return head + ui.tr("result.sysNothing")
+      if (r.error === "cancelled") return head + ui.tr("result.sysCancelled")
+    }
     if (r.ok) {
-      if (r.kind === "undo") return ui.fmt("result.undone", names(r.files))
+      if (r.kind === "clean") return cleaned(r)
+      if (r.kind === "undo" && r.undo) return ui.tr("result.sysUndone")
+      if (r.kind === "undo") return ui.fmt("result.undone", names((r.files || []).concat(Array.isArray(r.moved) ? r.moved : [])))
       if (r.kind === "healthy") return ui.fmt("result.healthy", names(r.written), ui.when(r.healthyTs))
       if (r.kind === "merge") return ui.fmt("result.merged", names(r.written))
       if (r.kind === "move") return ui.fmt("result.moved", names([r.moved]))
@@ -90,7 +105,7 @@ Rectangle {
     anchors.right: closeBtn.left
     anchors.rightMargin: Style.space(4)
     anchors.verticalCenter: parent.verticalCenter
-    visible: !bar.working && bar.good && !!bar.r.restore
+    visible: !bar.working && bar.good && !!bar.r.restore && bar.r.kind !== "system-wait" && !bar.r.undo
     fontFamily: bar.fontFamily
     iconText: "\u{F054C}"
     text: bar.ui ? bar.ui.tr("action.undo") : ""

@@ -35,19 +35,27 @@ const guard = fs.readFileSync(path.join(dir, "guard"), "utf8")
 const appIds = [...guard.matchAll(/^    \("([a-z]+)", \[/gm)].map(m => m[1])
 const kinds = [...new Set([...guard.matchAll(/kind="([a-z-]+)"|ex\["kind"\] = "([a-z-]+)"/g)].map(m => m[1] || m[2]))].concat(["other"])
 const whys = [...new Set([...guard.matchAll(/why="([a-z-]+)"|\["why"\] = "([a-z-]+)"/g)].map(m => m[1] || m[2]))]
+// full clean: the groups the panel lists and the reasons a thing is kept
+const cleanGroups = (guard.match(/^CLEAN_GROUPS = \(([^)]*)\)/m) || ["", ""])[1].match(/"([a-z]+)"/g).map(x => x.slice(1, -1)).filter(x => x !== "dev")
+const cleanWhys = [...new Set([...guard.matchAll(/skipped\.append\(\{"rel": [a-z]+, "why": "([a-z-]+)"\}\)/g)].map(m => m[1]))]
+  .concat(["linked", "blocked", "unreadable"])
 const dynamic = {
   "app.": appIds,
   "explain.": kinds,
   "why.": whys,
   "state.": ["default", "unshipped", "customized", "missing", "old-default", "whitespace", "linked", "app-owned", "large", "blocked", "unreadable"],
-  "history.action.": ["reset", "undo", "healthy", "merge", "move"],
+  "history.action.": ["reset", "undo", "healthy", "merge", "move", "clean", "system"],
   "change.op.": ["insert", "delete", "replace"],
-  "result.working.": ["reset", "undo", "healthy", "merge", "move"],
+  "result.working.": ["reset", "undo", "healthy", "merge", "move", "clean", "system"],
+  "clean.g.": cleanGroups,
+  "clean.d.": cleanGroups,
+  "clean.why.": cleanWhys,
   "shell.": ["parse", "version", "not-object", "unreadable"],
   "skip.": ["nothing-to-reset", "keep-unsafe"],
   "refused.": ["changed", "linked", "monitors-confirm", "nothing-to-undo", "internal", "other"],
 }
 if (appIds.length < 10) fail("couldn't read the app ids from the helper")
+if (cleanGroups.length !== 5 || cleanWhys.length < 6) fail("couldn't read the clean groups / reasons from the helper: " + cleanGroups + " / " + cleanWhys)
 for (const p of prefixes) if (!(p in dynamic)) fail("dynamic key family not listed in the test: " + p)
 for (const [p, ids] of Object.entries(dynamic)) for (const id of ids) if (!(p + id in en)) fail("missing " + p + id)
 // the states the helper can report are all in the list above

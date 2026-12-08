@@ -1,0 +1,16 @@
+# Changelog
+
+## 1.1.0 "Full clean"
+
+- **Full clean** (panel: bottom of *Your changes*; console: `config-guard clean`): back to a fresh Omarchy in one step, with a preview, a confirmation and one Undo. Groups, each with its own tick: Omarchy's configs in `~/.config` (reset whole; secrets, git identity and `monitors.lua` stay), your files in Omarchy's folders (moved aside: extras, hooks, template overrides, menu extensions, themes you installed; not the theme in use, not a Hyprland file your config still loads), third-party plugins (removed from `shell.json` the way `omarchy plugin disable` does, then moved aside; Config Guard keeps itself), Omarchy's files in `~/.local` (launchers, Nautilus extensions, Hyprland toggles), and, off by default, web apps and TUIs you added.
+- Nothing is deleted: moved things go to `~/.local/state/configguard/moved/<id>/` by rename, with a manifest. Undo is byte-exact and refuses when a moved thing changed or its place is taken. A clean whose preview no longer matches is refused; a clean that makes Hyprland report a new error is put back whole.
+- **System files** (unticked by default; console: `config-guard system-check`, `clean --system`): every installed package's files against pacman's mtree record, grouped by package and version (modified, missing, links, permissions; files added to `/usr/share/omarchy`). Fast size/mtime check, `--deep` hashes all. Restores offline from the exact cached package, every file sha256-verified first, through a small root helper (`system-helper`) run with sudo in Omarchy's floating terminal; edited files are backed up for Undo. Machine-specific files are never restored; `/etc` files Omarchy overrides are recognised; pacman `backup=` files only when ticked; an uncached package is named and the network fallback (`config-guard system-reinstall`, `pacman -S`) is offered, never run silently. A dev checkout is restored to its own HEAD with git.
+- System restore covers every kind of change: content, file/link/folder swaps in either direction, mode and owner of files and folders, deleted files and folders, and new files, links and whole folders nobody owns inside `/usr/share/omarchy` (moved aside into the backup, found at their top). The result is byte-exact the installed packages; Undo puts back your version the same way.
+- Kept copies of Omarchy's own packages (`omarchy`, `omarchy-settings`, or the `-dev` twins), verified against pacman's record, on first run and after every Omarchy update, current + previous version only, disk use shown, so offline restore survives a cleaned pacman cache. Restore source order: kept copy, pacman cache, then the network fallback you confirm.
+- History shows full cleans and system steps; restore points holding moved or system files are never pruned automatically.
+- `file_sha` now hashes whole files (it read the first 2 MB), and restore points keep whole files of any size.
+- Tests: `test/clean.test.py` (156 checks) with a fake pacman database, mtree and real `.pkg.tar.zst` packages.
+
+## 1.0.0
+
+- First release: health (Hyprland errors explained, last healthy version), your changes (diff per file, keep ticks, reset with restore points and Undo), after-update three-way merge, history, text console (`config-guard`).

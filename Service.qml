@@ -293,7 +293,18 @@ Item {
     expect[fileRel] = fileDoc.file.sha || "missing"
     reset([fileRel], keep, expect, confirmMonitors)
   }
-  function undo(id) { run("undo", id ? [root.helper, "undo", "--json", String(id)] : [root.helper, "undo", "--json"]) }
+  function undo(id) {
+    var rid = id ? String(id) : (lastRestore ? lastRestore.id : "")
+    var entry = (scanDoc.restore || []).filter(function(r) { return r.id === rid })[0]
+    if (entry && entry.system && /^\d{8}-\d{6}-[0-9a-f]{6}$/.test(rid)) {
+      // system files need root: the undo runs in a terminal too
+      lastWatch = stateDir + "/system/last.json"
+      launchTerminal("undo " + rid)
+      lastResult = { kind: "system-wait", ok: true, undo: true }
+      return
+    }
+    run("undo", rid ? [root.helper, "undo", "--json", rid] : [root.helper, "undo", "--json"])
+  }
   function restoreHealthy(rel, expect) {
     if (!validRel(rel)) return
     var cmd = [root.helper, "healthy-restore", rel, "--json"]
@@ -329,9 +340,202 @@ Item {
     onExited: {
       root.actionBusy = false
       if (!root.lastResult) root.lastResult = { kind: root.actionKind, ok: false, error: "internal" }
-      root.refresh()
+      var then = root.pendingSystem && root.lastResult.kind === "clean" && root.lastResult.ok
+      root.pendingSystem = false
+      if (then) { root.lastClean = root.lastResult; root.planSystem(root.lastResult.restore) }
+      else root.refresh()
       if (root.fileRel) root.openFile(root.fileRel)
+      if (root.cleanDoc && root.lastResult.kind !== "system") root.cleanPreview()
     }
+  }
+
+  // ---------------------------------------------------------------- full clean
+
+  // Back to a fresh Omarchy in one step: the preview the helper makes for
+  // the ticked groups, applied with the token it gave (a change since is
+  // refused), with one Undo. System files are optional and need root: the
+  // helper prepares a verified plan, and a terminal runs it with sudo, the
+  // way Omarchy runs its own privileged commands from the menu.
+  readonly property var cleanGroupIds: ["config", "extras", "plugins", "local", "launchers"]
+  property var cleanGroups: ["config", "extras", "plugins", "local"]
+  property var cleanDoc: null
+  property bool cleanBusy: false
+  property bool cleanAgain: false
+  property bool systemOn: false
+  property bool systemEtc: false
+  property var systemOff: ({})
+  property var systemDoc: null
+  property bool systemBusy: false
+  property var systemProgress: null
+  property var systemPlan: null
+  property bool pendingSystem: false
+  property string lastWatch: ""
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")) + "/configguard"
+  readonly property bool hasDev: !!systemDoc && !!systemDoc.dev && !!systemDoc.dev.ok && systemDoc.dev.count > 0
+  readonly property var cleanEffective: cleanGroups.concat(systemOn && hasDev ? ["dev"] : [])
+
+  function cleanPreview() {
+    if (cleanProc.running) { cleanAgain = true; return }
+    cleanBusy = true
+    cleanProc.command = [root.helper, "clean-preview", "--json", JSON.stringify(cleanEffective)]
+    cleanProc.running = true
+  }
+  Process {
+    id: cleanProc
+    stdout: SplitParser { onRead: function(line) { var j = root.parse(line); if (j && j.groups) root.cleanDoc = j } }
+    onExited: {
+      root.cleanBusy = false
+      if (root.cleanAgain) { root.cleanAgain = false; root.cleanPreview() }
+    }
+  }
+  function setCleanGroup(id, on) {
+    if (cleanGroupIds.indexOf(id) === -1) return
+    var g = cleanGroups.filter(function(x) { return x !== id })
+    if (on) g.push(id)
+    cleanGroups = cleanGroupIds.filter(function(x) { return g.indexOf(x) !== -1 })
+    cleanPreview()
+  }
+  function setSystem(on) {
+    systemOn = !!on
+    if (systemOn && !systemDoc && !systemBusy) checkSystem(false)
+    cleanPreview()
+  }
+  function checkSystem(deep) {
+    if (systemProc.running) return
+    systemBusy = true
+    systemProgress = null
+    systemProc.command = deep ? [root.helper, "system-check", "--json", "--progress", "--deep"]
+                              : [root.helper, "system-check", "--json", "--progress"]
+    systemProc.running = true
+  }
+  Process {
+    id: systemProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        var j = root.parse(line)
+        if (!j) return
+        if (j.progress !== undefined) root.systemProgress = j
+        else if (j.packages) root.systemDoc = j
+      }
+    }
+    onExited: { root.systemBusy = false; root.systemProgress = null; if (root.systemOn) root.cleanPreview() }
+  }
+  // what the system step offers: never a machine's own file or Omarchy's /etc
+  // setting; pacman's backup= files only when ticked
+  function offered(f) {
+    if (f.protected || f.state === "omarchy") return false
+    return !f.backup || systemEtc
+  }
+  function setSystemPkg(name, on) {
+    var o = Object.assign({}, systemOff)
+    if (on) delete o[name]; else o[name] = true
+    systemOff = o
+  }
+  function setSystemEtc(on) { systemEtc = !!on }
+  readonly property var systemPackages: systemDoc ? (systemDoc.packages || []).filter(function(p) { return !p.error && p.files.some(root.offered) }) : []
+  readonly property int systemCount: {
+    if (!systemOn || !systemDoc) return 0
+    var n = (systemDoc.added || []).length
+    for (let i = 0; i < systemPackages.length; i++) {
+      let p = systemPackages[i]
+      if (systemOff[p.name] || !p.cached && p.files.some(function(f) { return root.offered(f) && f.state !== "perms" })) continue
+      n += p.files.filter(root.offered).length
+    }
+    return n
+  }
+  readonly property var systemUncached: systemPackages.filter(function(p) { return !p.cached && !root.systemOff[p.name] })
+
+  function applyClean() {
+    if (actionProc.running || planProc.running) return
+    var groups = cleanEffective
+    pendingSystem = systemOn && systemCount > 0
+    if (groups.length && cleanDoc && cleanDoc.total > 0 && cleanDoc.token) {
+      run("clean", [root.helper, "clean", "--json", JSON.stringify(groups), String(cleanDoc.token)])
+    } else if (pendingSystem) {
+      pendingSystem = false
+      planSystem("")
+    }
+  }
+  function planSystem(of) {
+    if (planProc.running) return
+    var pk = systemPackages.filter(function(p) { return !root.systemOff[p.name] }).map(function(p) { return p.name })
+    planOf = /^\d{8}-\d{6}-[0-9a-f]{6}$/.test(String(of || "")) ? String(of) : ""
+    actionBusy = true
+    actionKind = "system"
+    planProc.command = [root.helper, "system-plan", "--json", JSON.stringify({ packages: pk, etc: systemEtc, added: true })]
+    planProc.running = true
+  }
+  property string planOf: ""
+  property var lastClean: null
+  Process {
+    id: planProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        var j = root.parse(line)
+        if (!j || j.items === undefined) return
+        root.systemPlan = j
+        if (j.ok && j.items > 0) {
+          root.lastWatch = root.stateDir + "/system/last.json"
+          root.launchTerminal("system-apply " + j.id + (root.planOf ? " --of " + root.planOf : ""))
+          root.lastResult = { kind: "system-wait", ok: true, plan: j, clean: root.planOf ? root.lastClean : null,
+                              restore: root.planOf ? root.planOf : "" }
+        } else {
+          root.lastResult = { kind: "system", ok: false, error: (j.notCached || []).length ? "not-cached" : (j.bad || []).length ? "tampered" : "nothing",
+                              plan: j, clean: root.planOf ? root.lastClean : null }
+        }
+      }
+    }
+    onExited: { root.actionBusy = false; root.refresh() }
+  }
+  // Omarchy's own packages, kept so a restore works offline after the pacman
+  // cache is cleaned: asked for once per new installed version (first run,
+  // and after an Omarchy update), when a scan says one isn't kept yet.
+  property string keptAsked: ""
+  Process {
+    id: keepProc
+    command: [root.helper, "keep-packages"]
+    onExited: root.scan()
+  }
+  onScanDocChanged: {
+    var need = scanDoc && scanDoc.kept && scanDoc.kept.needed ? scanDoc.kept.needed.join(",") : ""
+    if (need && need !== keptAsked && !keepProc.running) { keptAsked = need; keepProc.running = true }
+  }
+
+  // Omarchy's way to run a command that asks for sudo: a floating terminal
+  // with its presentation (omarchy-launch-floating-terminal-with-presentation).
+  Process { id: termProc }
+  function quoted(path) { return "'" + String(path) + "'" }
+  function launchTerminal(args) {
+    if (String(root.helper).indexOf("'") !== -1 || !/^[a-z-]+( [A-Za-z0-9@._+:-]+)*$/.test(String(args)) || termProc.running) return
+    termProc.command = ["omarchy-launch-floating-terminal-with-presentation", quoted(root.helper) + " " + args]
+    termProc.running = true
+  }
+  function reinstall(names) {
+    var list = (names || []).filter(function(n) { return /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/.test(n) })
+    if (list.length) launchTerminal("system-reinstall " + list.join(" "))
+  }
+  // the terminal writes system/last.json when it's done; the panel reads it
+  FileView {
+    path: root.lastWatch
+    watchChanges: true
+    printErrors: false
+    preload: false
+    blockAllReads: true
+    onFileChanged: if (!lastProc.running) lastProc.running = true
+  }
+  Process {
+    id: lastProc
+    command: [root.helper, "system-last"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var j = root.parse(line)
+        if (!j || j.error === "none") return
+        root.lastResult = Object.assign({ kind: j.undo ? "undo" : "system" }, j)
+        root.systemDoc = null
+        if (root.systemOn) root.checkSystem(false)
+      }
+    }
+    onExited: root.refresh()
   }
 
   // The editor Omarchy uses, at the line.

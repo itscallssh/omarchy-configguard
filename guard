@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PLUGIN_ID = "io.github.itscallssh.configguard"
 VIEWS = ("health", "changes", "history")
 HOME = os.path.expanduser("~")
@@ -43,6 +43,10 @@ PKG_CACHE = os.environ.get("CONFIGGUARD_PKG_CACHE") or "/var/cache/pacman/pkg"
 PACMAN_LOCAL = os.environ.get("CONFIGGUARD_PACMAN_LOCAL") or "/var/lib/pacman/local"
 XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
 STATE = os.path.join(XDG_STATE, "configguard")
+LOCAL = os.path.join(HOME, ".local")
+# The areas Config Guard writes or moves things in: ~/.config, ~/.local, its
+# own state folder, and a dev checkout of Omarchy ($OMARCHY_PATH, git only).
+AREAS = ("config", "local", "state", "dev")
 
 HEALTHY_KEEP = 20          # healthy versions kept per file
 RESTORE_KEEP = 30          # restore points kept
@@ -197,18 +201,31 @@ class Refused(Exception):
         self.detail = detail
 
 
-def user_path(rel):
-    """~/.config/<rel>, refusing anything that would leave ~/.config: an
-    invalid path, or a symlink anywhere below ~/.config on the way to it
-    (a symlink is a link you made, or a theme's; it is never written through)."""
+def area_root(area):
+    if area == "config":
+        return CONFIG
+    if area == "local":
+        return LOCAL
+    if area == "state":
+        return STATE
+    if area == "dev":
+        return OMARCHY_PATH
+    raise Refused("invalid-path", area)
+
+
+def user_path(rel, area="config", leaf_link=False):
+    """~/.config/<rel> (or ~/.local, Config Guard's state, a dev checkout),
+    refusing anything that would leave it: an invalid path, or a symlink
+    anywhere below it on the way (a symlink is a link you made, or a theme's;
+    it is never written through)."""
     if not valid_rel(rel):
         raise Refused("invalid-path", rel)
-    base = os.path.realpath(CONFIG)
+    base = os.path.realpath(area_root(area))
     cur = base
     parts = rel.split("/")
     for i, part in enumerate(parts):
         cur = os.path.join(cur, part)
-        if os.path.islink(cur):
+        if os.path.islink(cur) and not (leaf_link and i == len(parts) - 1):
             raise Refused("linked", rel)
         if i < len(parts) - 1 and os.path.exists(cur) and not os.path.isdir(cur):
             raise Refused("not-a-dir", rel)
@@ -273,7 +290,7 @@ def file_sha(path):
     if not os.path.exists(path):
         return "missing"
     try:
-        return sha(read_bytes(path))
+        return stream_sha(path)
     except OSError:
         return "unreadable"
 
@@ -1221,7 +1238,8 @@ def scan(record=True):
            "skelDiffers": skel_differs(rels) if kind == "omarchy" else False,
            "apps": apps, "counts": counts, "stale": stale, "backups": backups,
            "restore": restore_list(5), "health": load_json(os.path.join(STATE, "health.json"), None),
-           "omarchyChanged": st.get("omarchyChanged"), "scannedAt": now(), "healthy": healthy_summary()}
+           "omarchyChanged": st.get("omarchyChanged"), "scannedAt": now(), "healthy": healthy_summary(),
+           "kept": kept_summary()}
     doc["healthyFiles"] = len(doc["healthy"])
     if record:
         prev = st.get("omarchy")
@@ -1359,7 +1377,8 @@ def restore_list(limit=RESTORE_KEEP):
             continue
         res.append({"id": name, "time": m.get("time") or 0, "action": m.get("action"), "label": m.get("label", ""),
                     "files": [f.get("rel") for f in m.get("files", [])], "undone": bool(m.get("undone")),
-                    "of": m.get("of")})
+                    "of": m.get("of"), "moves": len(m.get("moves") or []), "system": m.get("system") or None,
+                    "counts": m.get("counts") or None})
     res.sort(key=lambda r: r["time"], reverse=True)
     return res[:limit]
 
@@ -1381,17 +1400,19 @@ class Transaction:
     def _save(self):
         save_json(os.path.join(self.dir, "manifest.json"), self.manifest)
 
-    def write(self, rel, data, expect, mode=None):
-        path = user_path(rel)
+    def write(self, rel, data, expect, mode=None, area="config"):
+        path = user_path(rel, area)
         cur = file_sha(path)
         if expect is not None and cur != expect:
             raise Refused("changed", rel)
         if cur in ("link", "unreadable"):
             raise Refused("linked" if cur == "link" else "unreadable", rel)
         entry = {"rel": rel, "before": cur, "after": sha(data), "blob": None, "mode": None}
+        if area != "config":
+            entry["area"] = area
         ensure_dir(os.path.join(self.dir, "files"))
         if cur != "missing":
-            before = read_bytes(path)
+            before = read_bytes(path, limit=1 << 31)
             entry["mode"] = stat.S_IMODE(os.lstat(path).st_mode)
             blob = "files/%d" % len(self.manifest["files"])
             atomic_write(os.path.join(self.dir, blob), before, mode=0o600)
@@ -1403,15 +1424,17 @@ class Transaction:
         atomic_write(path, data, mode=mode if mode is not None else entry["mode"], expect=cur)
         return entry
 
-    def remove(self, rel, expect, dest=None):
+    def remove(self, rel, expect, dest=None, area="config"):
         """Move a file out of ~/.config (into `dest`), keeping it in the restore point."""
-        path = user_path(rel)
+        path = user_path(rel, area)
         cur = file_sha(path)
         if cur != expect:
             raise Refused("changed", rel)
-        data = read_bytes(path)
+        data = read_bytes(path, limit=1 << 31)
         entry = {"rel": rel, "before": cur, "after": "missing", "blob": "files/%d" % len(self.manifest["files"]),
                  "mode": stat.S_IMODE(os.lstat(path).st_mode)}
+        if area != "config":
+            entry["area"] = area
         ensure_dir(os.path.join(self.dir, "files"))
         atomic_write(os.path.join(self.dir, entry["blob"]), data, mode=0o600)
         self.manifest["files"].append(entry)
@@ -1424,8 +1447,27 @@ class Transaction:
         os.unlink(path)
         return entry
 
+    def move(self, frm, to):
+        """Move a file, folder or link (never followed) from one place to
+        another, by rename: the bytes, modes and times stay exactly as they
+        were. `frm` and `to` are (area, rel). The fingerprint taken here is
+        what undo checks before it moves anything back."""
+        src = user_path(frm[1], frm[0], leaf_link=True)
+        dst = user_path(to[1], to[0], leaf_link=True)
+        if not os.path.lexists(src):
+            raise Refused("missing", frm[1])
+        if os.path.lexists(dst):
+            raise Refused("exists", to[1])
+        fp, count = tree_fp(src)
+        entry = {"from": list(frm), "to": list(to), "fp": fp, "count": count,
+                 "kind": "link" if os.path.islink(src) else "dir" if os.path.isdir(src) else "file"}
+        self.manifest.setdefault("moves", []).append(entry)
+        self._save()
+        move_tree(src, dst, fp)
+        return entry
+
     def done(self):
-        if self.manifest["files"]:
+        if self.manifest["files"] or self.manifest.get("moves") or self.manifest.get("system"):
             self._save()
             prune_restore()
         return self.id
@@ -1444,8 +1486,80 @@ def write_bak(path, data, mode):
 
 
 def prune_restore():
+    """Old restore points go, except those holding moved files or system
+    files: what they hold exists nowhere else, so only you remove them."""
     for r in restore_list(10 ** 6)[RESTORE_KEEP:]:
+        if r.get("moves") or r.get("system"):
+            continue
         shutil.rmtree(os.path.join(restore_dir(), r["id"]), ignore_errors=True)
+
+
+def tree_fp(path):
+    """A fingerprint of a file, link or folder (never followed): every
+    entry's type, mode, size, link target and sha256. Returns (fp, files)."""
+    entries = []
+    count = 0
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return sha(("L" + os.readlink(path)).encode("utf-8", "surrogateescape")), 1
+    if not stat.S_ISDIR(st.st_mode):
+        return sha(("F%o:" % stat.S_IMODE(st.st_mode)).encode() + stream_sha(path).encode()), 1
+    for dp, dn, fn in os.walk(path, followlinks=False):
+        dn.sort()
+        rel_dp = os.path.relpath(dp, path)
+        entries.append(["D", rel_dp, stat.S_IMODE(os.lstat(dp).st_mode)])
+        for n in sorted(fn) + [d for d in dn if os.path.islink(os.path.join(dp, d))]:
+            p = os.path.join(dp, n)
+            r = os.path.join(rel_dp, n)
+            s2 = os.lstat(p)
+            count += 1
+            if stat.S_ISLNK(s2.st_mode):
+                entries.append(["L", r, os.readlink(p)])
+            elif stat.S_ISREG(s2.st_mode):
+                entries.append(["F", r, stat.S_IMODE(s2.st_mode), s2.st_size, stream_sha(p)])
+            else:
+                entries.append(["S", r, stat.S_IFMT(s2.st_mode)])
+    return sha(json.dumps(entries, ensure_ascii=True).encode()), count
+
+
+def stream_sha(path):
+    h = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def move_tree(src, dst, fp):
+    """rename(); across file systems a copy that must match the fingerprint
+    before the original is removed."""
+    ensure_dir(os.path.dirname(dst))
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as e:
+        if e.errno != 18:      # EXDEV
+            raise
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copy2)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+    if tree_fp(dst)[0] != fp:
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        else:
+            os.unlink(dst)
+        raise Refused("copy-differs", src)
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.rmtree(src)
+    else:
+        os.unlink(src)
 
 
 def load_restore(rid):
@@ -1457,10 +1571,13 @@ def load_restore(rid):
     return m
 
 
-def undo(rid=None, force=False):
+def undo(rid=None, force=False, system_runner=None):
     """Put back every file of a restore point (the newest not undone yet).
     Refuses a file that changed after that reset unless `force`; undo itself
-    is a restore point, so it can be undone too."""
+    is a restore point, so it can be undone too. Moved files and folders go
+    back by rename after their fingerprint matches (never forced, never over
+    something that took their place). System files need root: the caller
+    passes `system_runner` (the terminal does), else it is refused."""
     with Lock():
         if not rid:
             cands = [r for r in restore_list(RESTORE_KEEP) if not r["undone"]]
@@ -1470,28 +1587,75 @@ def undo(rid=None, force=False):
         m = load_restore(rid)
         if m.get("undone"):
             raise Refused("already-undone", rid)
-        # check every file first: all or nothing
+        # check every file and every moved thing first: all or nothing
         for f in m.get("files", []):
-            path = user_path(f["rel"])
+            path = user_path(f["rel"], f.get("area", "config"))
             cur = file_sha(path)
             if cur != f["after"] and not force:
                 raise Refused("changed", f["rel"])
+        for mv in m.get("moves") or []:
+            dst = user_path(mv["to"][1], mv["to"][0], leaf_link=True)
+            src = user_path(mv["from"][1], mv["from"][0], leaf_link=True)
+            if not os.path.lexists(dst) or tree_fp(dst)[0] != mv["fp"]:
+                raise Refused("changed", mv["from"][1])
+            if os.path.lexists(src):
+                raise Refused("exists", mv["from"][1])
+        sysid = m.get("system")
+        sys_res = None
+        if sysid and system_status(sysid) == "applied":
+            if not system_runner:
+                raise Refused("needs-terminal", sysid)
+            sys_res = system_runner(sysid)
+            if not sys_res or not sys_res.get("ok"):
+                raise Refused((sys_res or {}).get("error") or "system-failed", (sys_res or {}).get("detail", ""))
         tx = Transaction("undo", m.get("label", ""), of=rid, bak=False)
-        for f in reversed(m.get("files", [])):
-            path = user_path(f["rel"])
-            cur = file_sha(path)
-            if f["before"] == "missing":
-                if cur != "missing":
-                    tx.remove(f["rel"], cur)
-            else:
-                data = read_bytes(os.path.join(restore_dir(), rid, f["blob"]))
-                if sha(data) != f["before"]:
-                    raise Refused("restore-point-damaged", f["rel"])
-                tx.write(f["rel"], data, cur, mode=f.get("mode"))
+        try:
+            for mv in reversed(m.get("moves") or []):
+                tx.move(tuple(mv["to"]), tuple(mv["from"]))
+            for f in reversed(m.get("files", [])):
+                area = f.get("area", "config")
+                path = user_path(f["rel"], area)
+                cur = file_sha(path)
+                if f["before"] == "missing":
+                    if cur != "missing":
+                        tx.remove(f["rel"], cur, area=area)
+                else:
+                    data = read_bytes(os.path.join(restore_dir(), rid, f["blob"]), limit=1 << 31)
+                    if sha(data) != f["before"]:
+                        raise Refused("restore-point-damaged", f["rel"])
+                    tx.write(f["rel"], data, cur, mode=f.get("mode"), area=area)
+        except (Refused, OSError):
+            rollback(tx)
+            raise
         m["undone"] = True
         save_json(os.path.join(restore_dir(), rid, "manifest.json"), m)
         tx.done()
-        return {"ok": True, "undid": rid, "restore": tx.id, "files": [f["rel"] for f in m.get("files", [])]}
+        after_change(m)
+        res = {"ok": True, "undid": rid, "restore": tx.id, "files": [f["rel"] for f in m.get("files", [])],
+               "moved": [mv["from"][1] for mv in m.get("moves") or []]}
+        if sys_res:
+            res["system"] = sys_res.get("restored") or []
+        return res
+
+
+def after_change(m):
+    """What Omarchy runs after the same change by hand: the shell rescans
+    plugins (omarchy-plugin-remove), the launcher database is rebuilt
+    (omarchy-refresh-applications), tmux/hyprsunset restart."""
+    if not in_session():
+        return
+    rels = [(f.get("area", "config"), f["rel"]) for f in m.get("files", [])]
+    for mv in m.get("moves") or []:
+        rels.append(tuple(mv["from"]))
+        rels.append(tuple(mv["to"]))
+    if any(a == "config" and r.startswith("omarchy/plugins/") for a, r in rels) and which("omarchy-shell"):
+        run(["omarchy-shell", "shell", "rescanPlugins"], timeout=10)
+    if any(a == "local" and r.startswith("share/applications/") for a, r in rels) and which("update-desktop-database"):
+        run(["update-desktop-database", os.path.join(LOCAL, "share", "applications")], timeout=20)
+    for a, r in rels:
+        for cmd in AFTER_RESET.get(r, []) if a == "config" else []:
+            if which(cmd):
+                run([cmd], timeout=20)
 
 
 # ---------------------------------------------------------------- healthy versions of the Hyprland config
@@ -2066,10 +2230,10 @@ def checked_write(action, label, writes, of=None, verify=True):
 
 
 def rollback(tx):
-    """Undo a transaction in place (newest write first)."""
+    """Undo a transaction in place (newest write first, then moves back)."""
     for f in reversed(tx.manifest["files"]):
         try:
-            path = user_path(f["rel"])
+            path = user_path(f["rel"], f.get("area", "config"))
             if file_sha(path) != f["after"]:
                 continue
             if f["before"] == "missing":
@@ -2079,6 +2243,22 @@ def rollback(tx):
                 atomic_write(path, data, mode=f.get("mode"), expect=f["after"])
         except (Refused, OSError):
             continue
+    for mv in reversed(tx.manifest.get("moves") or []):
+        try:
+            src = user_path(mv["from"][1], mv["from"][0], leaf_link=True)
+            dst = user_path(mv["to"][1], mv["to"][0], leaf_link=True)
+            if os.path.lexists(dst) and not os.path.lexists(src):
+                move_tree(dst, src, mv["fp"])
+        except (Refused, OSError):
+            continue
+    moved = os.path.join(STATE, "moved", tx.id)
+    if os.path.isdir(moved):
+        for dp, dn, fn in os.walk(moved, topdown=False):
+            if not fn:
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    pass
     for b in tx.baks:
         try:
             os.unlink(b)
@@ -2318,6 +2498,1277 @@ def install_cli():
     return {"ok": True, "path": "~/.local/bin/config-guard"}
 
 
+# ---------------------------------------------------------------- full clean
+#
+# Back to a fresh Omarchy, in one step with one Undo. Every group can be
+# ticked on its own:
+#   config     every config Omarchy ships, reset whole (your secrets and git
+#              identity stay; monitors.lua keeps its own reset)
+#   extras     files you added in Omarchy's folders, moved aside
+#   plugins    third-party plugins: taken out of shell.json the way
+#              `omarchy plugin disable` does, their folders moved aside
+#   local      what Omarchy puts in ~/.local (launchers, Nautilus extensions,
+#              Hyprland toggles), back to the shipped copies
+#   launchers  web apps and TUIs you added with Omarchy's installers, moved
+#              aside with their icons (off unless ticked)
+# Nothing is deleted: moved things go to ~/.local/state/configguard/moved/<id>/.
+
+CLEAN_GROUPS = ("config", "extras", "plugins", "local", "launchers", "dev")
+CLEAN_DEFAULT = ("config", "extras", "plugins", "local")
+# default/hypr/toggles that /etc/skel seeds, when /etc/skel can't be read
+SKEL_TOGGLES_FALLBACK = ("flags.lua",)
+WEBAPP_EXEC = re.compile(r"^Exec=(omarchy-launch-webapp|omarchy-webapp-handler)", re.M)
+TUI_EXEC = re.compile(r"^Exec=xdg-terminal-exec --app-id=TUI\.", re.M)
+
+
+def omarchy_file(*parts):
+    p = os.path.join(OMARCHY_PATH, *parts)
+    return p if os.path.isfile(p) and not os.path.islink(p) else None
+
+
+def skel_local(*parts):
+    p = os.path.join(SKEL, ".local", *parts)
+    return p if os.path.exists(p) else None
+
+
+def region():
+    """omarchy-region: /etc/omarchy/region, else global."""
+    f = os.environ.get("OMARCHY_REGION_FILE") or "/etc/omarchy/region"
+    try:
+        r = open(f).read().strip()
+    except OSError:
+        r = ""
+    return r if re.fullmatch(r"[a-z]{2,10}", r or "") else "global"
+
+
+def list_names(path):
+    """A list file in Omarchy's format: one name per line, # comments."""
+    res = []
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            line = re.sub(r"\s*#.*$", "", line).strip()
+            if line:
+                res.append(line)
+    except OSError:
+        pass
+    return res
+
+
+def plugin_dirs():
+    """Third-party plugins the shell scans (scan-plugins: every entry of
+    ~/.config/omarchy/plugins not starting with a dot that is a folder, or a
+    link to one, with a manifest.json). Returns [(name, manifest, is_link)]."""
+    d = os.path.join(CONFIG, "omarchy", "plugins")
+    res = []
+    if link_state("omarchy/plugins") or not os.path.isdir(d):
+        return res
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if name.startswith(".") or not valid_rel("omarchy/plugins/" + name) or not os.path.isdir(p):
+            continue
+        man = load_json(os.path.join(p, "manifest.json"), None)
+        if not isinstance(man, dict):
+            continue
+        res.append((name, man, os.path.islink(p)))
+    return res
+
+
+def is_self(name, man):
+    if man.get("id") == PLUGIN_ID:
+        return True
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        return os.path.realpath(os.path.join(CONFIG, "omarchy", "plugins", name)) == here
+    except OSError:
+        return False
+
+
+BAR_SECTIONS = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
+
+
+def _entry_id(e):
+    return str(e.get("id", "")) if isinstance(e, dict) else str(e or "")
+
+
+def shell_disable(cfg, pid, man):
+    """PluginRegistry.setEnabled(id, false), in Python, for a plugin that is
+    going away: every place shell.json names it (all bar sections and
+    plugins[], not only the first), a bar option handed back to the one it
+    was cloned from, a clone's source put back (restoreCloneSource)."""
+    kinds = man.get("kinds") if isinstance(man.get("kinds"), list) else []
+    meta = man.get("omarchy") if isinstance(man.get("omarchy"), dict) else {}
+    cloned = str(meta.get("clonedFrom") or "")
+    bar = cfg.get("bar") if isinstance(cfg.get("bar"), dict) else None
+    layout = bar.get("layout") if bar and isinstance(bar.get("layout"), dict) else None
+    changed = False
+    if "bar" in kinds:
+        if bar is not None and str(bar.get("id", "")) == pid:
+            if cloned and cloned != "omarchy.bar":
+                bar["id"] = cloned
+            else:
+                del bar["id"]
+            changed = True
+    if layout is not None:
+        for sec in BAR_SECTIONS:
+            arr = layout.get(sec)
+            if not isinstance(arr, list):
+                continue
+            keep = []
+            for i, e in enumerate(arr):
+                if _entry_id(e) != pid:
+                    keep.append(e)
+                    continue
+                changed = True
+                if cloned:
+                    # the clone's place and settings go back to its source
+                    # (restoreCloneSource), once
+                    rep = dict(e) if isinstance(e, dict) else {}
+                    rep["id"] = cloned
+                    if not any(_entry_id(x) == cloned for s2 in BAR_SECTIONS for x in (layout.get(s2) or [])
+                               if isinstance(layout.get(s2), list)) and not any(_entry_id(x) == cloned for x in keep):
+                        keep.append(rep)
+            layout[sec] = keep
+    plugs = cfg.get("plugins")
+    if isinstance(plugs, list):
+        kept = [e for e in plugs if _entry_id(e) != pid]
+        if len(kept) != len(plugs):
+            cfg["plugins"] = kept
+            changed = True
+    restores = cfg.get("cloneSourceRestores")
+    if isinstance(restores, list) and pid in restores:
+        if cloned and isinstance(cfg.get("disabledPlugins"), list):
+            cfg["disabledPlugins"] = [x for x in cfg["disabledPlugins"] if x != cloned]
+            if not cfg["disabledPlugins"]:
+                del cfg["disabledPlugins"]
+        cfg["cloneSourceRestores"] = [x for x in restores if x != pid]
+        if not cfg["cloneSourceRestores"]:
+            del cfg["cloneSourceRestores"]
+        changed = True
+    return changed
+
+
+def self_entries(cfg):
+    """Where shell.json has Config Guard: its bar entry and its plugins[] entry."""
+    res = {"bar": None, "plugin": None}
+    bar = cfg.get("bar") if isinstance(cfg, dict) and isinstance(cfg.get("bar"), dict) else {}
+    layout = bar.get("layout") if isinstance(bar.get("layout"), dict) else {}
+    for sec in BAR_SECTIONS:
+        arr = layout.get(sec)
+        if isinstance(arr, list):
+            for i, e in enumerate(arr):
+                if _entry_id(e) == PLUGIN_ID:
+                    res["bar"] = (sec, i, e)
+                    break
+        if res["bar"]:
+            break
+    for e in cfg.get("plugins") or [] if isinstance(cfg, dict) else []:
+        if _entry_id(e) == PLUGIN_ID:
+            res["plugin"] = e
+    return res
+
+
+def keep_self(cfg, mine):
+    """Config Guard keeps itself: its bar place and settings survive a clean."""
+    want = self_entries(mine)
+    have = self_entries(cfg)
+    if want["bar"] and not have["bar"]:
+        sec, i, e = want["bar"]
+        if not isinstance(cfg.get("bar"), dict):
+            cfg["bar"] = {}
+        if not isinstance(cfg["bar"].get("layout"), dict):
+            cfg["bar"]["layout"] = {}
+        arr = cfg["bar"]["layout"].get(sec)
+        if not isinstance(arr, list):
+            arr = cfg["bar"]["layout"][sec] = []
+        arr.insert(min(i, len(arr)), e)
+    if want["plugin"] and not have["plugin"]:
+        if not isinstance(cfg.get("plugins"), list):
+            cfg["plugins"] = []
+        cfg["plugins"].append(want["plugin"])
+
+
+def shell_bytes(cfg):
+    """shell.json the way the shell writes it (JSON.stringify(c, null, 2))."""
+    c = dict(cfg)
+    c["version"] = 1
+    return (json.dumps(c, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def plan_shell(groups, plugins):
+    """What shell.json becomes for these groups, or None when unchanged."""
+    rel = "omarchy/shell.json"
+    if link_state(rel):
+        return None
+    path = user_path(rel)
+    cur = file_sha(path)
+    mine = None
+    raw = None
+    if cur not in ("missing", "unreadable"):
+        raw = read_bytes(path)
+        try:
+            mine = json.loads(text_of(raw))
+        except ValueError:
+            mine = None
+    dflt = default_bytes(rel)
+    if "config" in groups and dflt is not None:
+        try:
+            cfg = json.loads(text_of(dflt))
+        except ValueError:
+            return None
+    elif isinstance(mine, dict):
+        cfg = json.loads(json.dumps(mine))
+    else:
+        return None
+    removed = []
+    if "plugins" in groups:
+        probe = json.loads(json.dumps(mine)) if isinstance(mine, dict) else {}
+        for name, man, _ in plugins:
+            if is_self(name, man):
+                continue
+            pid = str(man.get("id") or name)
+            shell_disable(cfg, pid, man)
+            if shell_disable(probe, pid, man):
+                removed.append(pid)
+    if isinstance(mine, dict):
+        keep_self(cfg, mine)
+    data = shell_bytes(cfg)
+    if "config" in groups and dflt is not None and cfg == json.loads(text_of(dflt)):
+        data = dflt               # byte-identical to Omarchy's when nothing of yours stays
+    if raw is not None and data == raw:
+        return None
+    if raw is not None and isinstance(mine, dict) and "config" not in groups and json.loads(text_of(data)) == mine:
+        return None
+    return {"op": "write", "area": "config", "rel": rel, "expect": cur, "data": data, "removed": removed,
+            "state": "missing" if cur == "missing" else "customized"}
+
+
+def hypr_requires(texts):
+    """Your top-level Hyprland files the others still load (require("hypr.x"),
+    or dofile/loadfile of a path ending in hypr/x.lua), so an extra they need
+    isn't moved away from them."""
+    names = set()
+    for t in texts:
+        for m in re.finditer(r"""(require|dofile|loadfile)\s*\(?\s*["']([^"']+)["']""", t):
+            v = m.group(2)
+            if m.group(1) == "require":
+                if v.startswith("hypr.") and v.count(".") == 1:
+                    names.add(v[5:])
+            elif v.endswith(".lua") and "/hypr/" in "/" + v:
+                names.add(os.path.basename(v)[:-4])
+    return names
+
+
+def current_theme():
+    try:
+        return open(os.path.join(LOCAL, "state", "omarchy", "current", "theme.name")).read().strip()
+    except OSError:
+        return ""
+
+
+def _move_item(area, rel, group, why=""):
+    """A thing to move aside, or None when it can't be (a link above it, gone)."""
+    try:
+        p = user_path(rel, area, leaf_link=True)
+        fp, count = tree_fp(p)
+    except (Refused, OSError):
+        return None
+    return {"op": "move", "area": area, "rel": rel, "fp": fp, "count": count, "why": why,
+            "kind": "link" if os.path.islink(p) else "dir" if os.path.isdir(p) else "file", "group": group}
+
+
+def _write_item(area, rel, data, group, state, why=""):
+    path = user_path(rel, area)
+    return {"op": "write", "area": area, "rel": rel, "expect": file_sha(path), "data": data, "group": group,
+            "state": state, "why": why}
+
+
+def plan_config():
+    items, skipped = [], []
+    _, _, rels = shipped()
+    for rel in rels:
+        if rel == "omarchy/shell.json":
+            continue
+        item, dflt, mine = classify(rel)
+        st = item["state"]
+        if st in ("default", "unshipped", "app-owned"):
+            continue
+        if st in ("linked", "blocked", "unreadable"):
+            skipped.append({"rel": rel, "why": st})
+            continue
+        if POLICY.get(rel, {}).get("guarded") and st != "missing":
+            skipped.append({"rel": rel, "why": "guarded"})
+            continue
+        if st in ("missing", "large"):
+            data = dflt
+        else:
+            data, changes = apply_keep(rel, dflt, mine, [])
+            if any(c.get("locked") for c in changes):
+                item["kept"] = [c["why"] for c in changes if c.get("locked")]
+        if mine is not None and data == mine:
+            continue
+        it = _write_item("config", rel, data, "config", st, "identity" if item.get("kept") else "")
+        items.append(it)
+    return items, skipped
+
+
+def plan_extras(config_items):
+    """Files you added in Omarchy's folders. Hyprland files your config still
+    loads, and the theme in use, stay (listed)."""
+    items, skipped = [], []
+    ex, _ = extras()
+    # what the Hyprland files will say after the clean
+    after = {}
+    for it in config_items:
+        if it["rel"].startswith("hypr/") and it["rel"].endswith(".lua"):
+            after[it["rel"]] = text_of(it["data"])
+    texts = []
+    mine_only = set(x["rel"] for x in ex)
+    for rel in hypr_files():
+        if rel in mine_only:
+            continue
+        if rel in after:
+            texts.append(after[rel])
+        else:
+            try:
+                texts.append(text_of(read_bytes(user_path(rel))))
+            except (OSError, Refused):
+                pass
+    needed = hypr_requires(texts)
+    for x in ex:
+        rel = x["rel"]
+        if rel.startswith("hypr/") and rel.endswith(".lua") and os.path.basename(rel)[:-4] in needed:
+            skipped.append({"rel": rel, "why": "required"})
+            continue
+        items.append(_move_item("config", rel, "extras", "yours"))
+    items = [i for i in items if i]
+    om = os.path.join(CONFIG, "omarchy")
+    if link_state("omarchy") or not os.path.isdir(om):
+        return [i for i in items if i], skipped
+    _, _, rels = shipped()
+    ship = set(rels)
+    # hooks: ~/.config/omarchy/hooks/<name> and <name>.d/* (omarchy-hook runs
+    # every file there that isn't *.sample)
+    hk = os.path.join(om, "hooks")
+    if os.path.isdir(hk) and not link_state("omarchy/hooks"):
+        for name in sorted(os.listdir(hk)):
+            p = os.path.join(hk, name)
+            rel = "omarchy/hooks/" + name
+            if not valid_rel(rel) or link_state(rel):
+                continue
+            if os.path.isfile(p) and not name.endswith(".sample") and not BACKUP_RE.search(name):
+                items.append(_move_item("config", rel, "extras", "hook"))
+            elif os.path.isdir(p) and name.endswith(".d"):
+                for n2 in sorted(os.listdir(p)):
+                    r2 = rel + "/" + n2
+                    p2 = os.path.join(p, n2)
+                    if valid_rel(r2) and r2 not in ship and not n2.endswith(".sample") and not BACKUP_RE.search(n2) \
+                            and (os.path.isfile(p2) or os.path.islink(p2)):
+                        items.append(_move_item("config", r2, "extras", "hook"))
+    # themed template overrides and menu extensions you added
+    for sub, why in (("themed", "template"), ("extensions", "extension")):
+        d = os.path.join(om, sub)
+        if not os.path.isdir(d) or link_state("omarchy/" + sub):
+            continue
+        for name in sorted(os.listdir(d)):
+            rel = "omarchy/%s/%s" % (sub, name)
+            p = os.path.join(d, name)
+            if not valid_rel(rel) or rel in ship or name.endswith(".sample") or name.startswith(".configguard-"):
+                continue
+            if os.path.isfile(p) or os.path.islink(p) or os.path.isdir(p):
+                items.append(_move_item("config", rel, "extras", why))
+    # themes you installed (omarchy-theme-install puts them here); the one in
+    # use stays, or Omarchy would lose its current theme
+    td = os.path.join(om, "themes")
+    if os.path.isdir(td) and not link_state("omarchy/themes"):
+        cur = current_theme()
+        for name in sorted(os.listdir(td)):
+            rel = "omarchy/themes/" + name
+            if name.startswith(".") or not valid_rel(rel):
+                continue
+            if name == cur:
+                skipped.append({"rel": rel, "why": "theme-in-use"})
+                continue
+            items.append(_move_item("config", rel, "extras", "theme"))
+    return [i for i in items if i], skipped
+
+
+def plan_plugins():
+    items, skipped = [], []
+    for name, man, is_link in plugin_dirs():
+        rel = "omarchy/plugins/" + name
+        if is_self(name, man):
+            continue
+        it = _move_item("config", rel, "plugins", "plugin")
+        if not it:
+            continue
+        it["plugin"] = {"id": str(man.get("id") or name), "name": str(man.get("name") or name)[:80], "link": is_link,
+                        "cloned": str((man.get("omarchy") or {}).get("clonedFrom") or "") if isinstance(man.get("omarchy"), dict) else ""}
+        items.append(it)
+    return items, skipped
+
+
+def app_sources():
+    """Launchers Omarchy ships: $OMARCHY_PATH/applications (the resync source,
+    the same files /etc/skel/.local/share/applications seeds)."""
+    src = {}
+    for base in (os.path.join(SKEL, ".local", "share", "applications"), os.path.join(OMARCHY_PATH, "applications")):
+        if os.path.isdir(base):
+            for n in os.listdir(base):
+                p = os.path.join(base, n)
+                if n.endswith(".desktop") and os.path.isfile(p) and not os.path.islink(p):
+                    src[n] = p
+    return src
+
+
+def icon_name(app):
+    """omarchy-webapp-remove-all's icon name for an app."""
+    return re.sub(r"^-|-$", "", re.sub(r"[^0-9a-z]+", "-", app.lower()))
+
+
+def plan_local():
+    """~/.local: Omarchy's launchers, Nautilus extensions and Hyprland
+    toggles back to the shipped copies; launchers you added through Omarchy
+    (web apps, TUIs) as a group of their own; everything else listed."""
+    local, launchers, listed = [], [], {"apps": [], "bin": [], "toggles": [], "nautilus": [], "state": 0}
+    apps_dir = os.path.join(LOCAL, "share", "applications")
+    src = app_sources()
+    templates = {}
+    tdir = os.path.join(OMARCHY_PATH, "default", "applications")
+    if os.path.isdir(tdir):
+        for n in os.listdir(tdir):
+            if n.endswith(".desktop"):
+                templates[n] = os.path.join(tdir, n)
+    # what omarchy-refresh-applications installs: the region's list (+ Alacritty)
+    wanted = {}
+    for name in list_names(os.path.join(OMARCHY_PATH, "default", "regions", region(), "applications")):
+        p = omarchy_file("applications", name + ".desktop")
+        if p:
+            wanted[name + ".desktop"] = p
+    if which("alacritty") and omarchy_file("default", "alacritty", "Alacritty.desktop"):
+        wanted["Alacritty.desktop"] = omarchy_file("default", "alacritty", "Alacritty.desktop")
+    have = set()
+    if os.path.isdir(apps_dir):
+        if not link_area("share/applications", "local"):
+            for n in sorted(os.listdir(apps_dir)):
+                rel = "share/applications/" + n
+                p = os.path.join(apps_dir, n)
+                if not n.endswith(".desktop") or not valid_rel(rel) or os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                have.add(n)
+                ref = src.get(n) or wanted.get(n) or templates.get(n)
+                body = read_bytes(p)
+                if ref:
+                    data = read_bytes(ref)
+                    if data != body:
+                        local.append(_write_item("local", rel, data, "local", "customized", "launcher"))
+                    continue
+                t = text_of(body)
+                kind = "webapp" if WEBAPP_EXEC.search(t) else "tui" if TUI_EXEC.search(t) else ""
+                if not kind:
+                    listed["apps"].append(n)
+                    continue
+                mv = _move_item("local", rel, "launchers", kind)
+                if not mv:
+                    continue
+                launchers.append(mv)
+                app = n[:-len(".desktop")]
+                for irel in ("share/icons/hicolor/256x256/apps/%s.png" % icon_name(app),
+                             "share/icons/hicolor/256x256/apps/%s.png" % app,
+                             "share/applications/icons/%s.png" % app):
+                    ip = os.path.join(LOCAL, irel)
+                    if valid_rel(irel) and os.path.isfile(ip) and not os.path.islink(ip) \
+                            and not any(x["rel"] == irel for x in launchers):
+                        mv = _move_item("local", irel, "launchers", "icon")
+                        if mv:
+                            launchers.append(mv)
+    for n, p in sorted(wanted.items()):
+        if n not in have and not os.path.lexists(os.path.join(apps_dir, n)):
+            try:
+                local.append(_write_item("local", "share/applications/" + n, read_bytes(p), "local", "missing", "launcher"))
+            except Refused:
+                pass
+    # Nautilus extensions /etc/skel seeds
+    nsrc = skel_local("share", "nautilus-python", "extensions") or (
+        os.path.join(OMARCHY_PATH, "default", "nautilus-python", "extensions")
+        if os.path.isdir(os.path.join(OMARCHY_PATH, "default", "nautilus-python", "extensions")) else None)
+    ndir = os.path.join(LOCAL, "share", "nautilus-python", "extensions")
+    shipped_ext = set()
+    if nsrc:
+        for n in sorted(os.listdir(nsrc)):
+            p = os.path.join(nsrc, n)
+            rel = "share/nautilus-python/extensions/" + n
+            if not n.endswith(".py") or not os.path.isfile(p) or not valid_rel(rel):
+                continue
+            shipped_ext.add(n)
+            try:
+                cur = file_sha(user_path(rel, "local"))
+            except Refused:
+                continue
+            data = read_bytes(p)
+            if cur == "missing":
+                local.append(_write_item("local", rel, data, "local", "missing", "nautilus"))
+            elif cur != sha(data) and cur not in ("link", "unreadable"):
+                local.append(_write_item("local", rel, data, "local", "customized", "nautilus"))
+    if os.path.isdir(ndir):
+        listed["nautilus"] = sorted(n for n in os.listdir(ndir) if n.endswith(".py") and n not in shipped_ext)
+    # Hyprland toggles (omarchy-hyprland-toggle copies default/hypr/toggles/<flag>.lua
+    # in to turn a flag on and removes it to turn it off)
+    tsrc = os.path.join(OMARCHY_PATH, "default", "hypr", "toggles")
+    flags = set(n for n in os.listdir(tsrc) if n.endswith(".lua")) if os.path.isdir(tsrc) else set()
+    sk = skel_local("state", "omarchy", "toggles", "hypr")
+    seeded = set(n for n in os.listdir(sk) if n.endswith(".lua")) if sk and os.path.isdir(sk) else set(SKEL_TOGGLES_FALLBACK)
+    tdir = os.path.join(LOCAL, "state", "omarchy", "toggles", "hypr")
+    for n in sorted(seeded):
+        rel = "state/omarchy/toggles/hypr/" + n
+        ref = os.path.join(sk, n) if sk and os.path.isfile(os.path.join(sk, n)) else os.path.join(tsrc, n)
+        if not os.path.isfile(ref):
+            continue
+        try:
+            cur = file_sha(user_path(rel, "local"))
+        except Refused:
+            continue
+        data = read_bytes(ref)
+        if cur == "missing":
+            local.append(_write_item("local", rel, data, "local", "missing", "toggle"))
+        elif cur != sha(data) and cur not in ("link", "unreadable"):
+            local.append(_write_item("local", rel, data, "local", "customized", "toggle"))
+    if os.path.isdir(tdir):
+        for n in sorted(os.listdir(tdir)):
+            rel = "state/omarchy/toggles/hypr/" + n
+            p = os.path.join(tdir, n)
+            if n in seeded or not valid_rel(rel) or os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if n in flags:
+                # a flag you turned on: turned off again (moved aside)
+                mv = _move_item("local", rel, "local", "toggle-on")
+                if mv:
+                    local.append(mv)
+            else:
+                listed["toggles"].append(n)
+    # listed only
+    bdir = os.path.join(LOCAL, "bin")
+    if os.path.isdir(bdir):
+        for n in sorted(os.listdir(bdir)):
+            p = os.path.join(bdir, n)
+            if n == "config-guard" and os.path.islink(p) and os.path.realpath(p) == os.path.realpath(__file__):
+                continue
+            if not n.startswith("."):
+                listed["bin"].append(n)
+    sdir = os.path.join(LOCAL, "state", "omarchy")
+    if os.path.isdir(sdir):
+        listed["state"] = sum(len(fn) for _, _, fn in os.walk(sdir))
+    return local, launchers, listed
+
+
+def git_head_bytes(rel):
+    try:
+        p = subprocess.run(["git", "-C", OMARCHY_PATH, "show", "HEAD:" + rel], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def plan_dev():
+    """A dev checkout at $OMARCHY_PATH: tracked files back to its own HEAD
+    (git, local). Part of the system-files option; no root needed."""
+    items = []
+    if not dev_checkout():
+        return items
+    st = dev_status()
+    if not st.get("ok"):
+        return items
+    code, so, _ = run(["git", "-C", OMARCHY_PATH, "diff", "HEAD", "--name-only", "-z"], timeout=30)
+    for rel in [r for r in so.split("\0") if r] if code == 0 else []:
+        if not valid_rel(rel):
+            continue
+        data = git_head_bytes(rel)
+        if data is None:
+            continue
+        try:
+            cur = file_sha(user_path(rel, "dev"))
+        except Refused:
+            continue
+        if cur == sha(data):
+            continue
+        items.append(_write_item("dev", rel, data, "dev", "missing" if cur == "missing" else "modified", "git"))
+    return items
+
+
+def link_area(rel, area):
+    try:
+        user_path(rel, area)
+        return None
+    except Refused as e:
+        return e.code
+
+
+def clean_plan(groups=CLEAN_DEFAULT):
+    """Every group's steps, whether ticked or not, with what each will do.
+    Which extras your Hyprland files still load depends on whether those
+    files are reset too, so the ticked groups go in."""
+    config, cskip = plan_config()
+    extras_, xskip = plan_extras(config if "config" in groups else [])
+    plugins, _ = plan_plugins()
+    local, launchers, listed = plan_local()
+    groups = {"config": config, "extras": extras_, "plugins": plugins, "local": local, "launchers": launchers,
+              "dev": plan_dev()}
+    return {"groups": groups, "skipped": cskip + xskip, "listed": listed,
+            "pluginRefs": [p for _, p, _ in plugin_dirs()]}
+
+
+def plan_token(plan, groups, shell):
+    """What the preview showed, as one hash: apply refuses when it differs."""
+    rows = []
+    for g in CLEAN_GROUPS:
+        if g not in groups:
+            continue
+        for it in plan["groups"][g]:
+            rows.append([g, it["op"], it["area"], it["rel"], it.get("expect") or it.get("fp"),
+                         sha(it["data"]) if it.get("data") is not None else ""])
+    if shell:
+        rows.append(["shell", shell["expect"], sha(shell["data"])])
+    return sha(json.dumps(rows, sort_keys=True).encode())[:32]
+
+
+def public_item(it):
+    out_ = {k: v for k, v in it.items() if k not in ("data",)}
+    if it["op"] == "write" and it.get("data") is not None:
+        try:
+            mine = read_bytes(user_path(it["rel"], it["area"])) if it.get("expect") not in ("missing", None) else b""
+        except (OSError, Refused):
+            mine = b""
+        if not is_binary(mine) and not is_binary(it["data"]):
+            out_["diffCount"] = count_changed(mine, it["data"]) if mine else len(text_of(it["data"]).split("\n"))
+    return out_
+
+
+def clean_preview(groups):
+    groups = [g for g in groups if g in CLEAN_GROUPS]
+    plan = clean_plan(groups)
+    plugins = plugin_dirs()
+    shell = plan_shell(groups, plugins)
+    doc = {"ok": True, "groups": [], "selected": groups, "token": plan_token(plan, groups, shell),
+           "skipped": plan["skipped"], "listed": plan["listed"], "omarchy": omarchy_version()}
+    for g in CLEAN_GROUPS:
+        its = plan["groups"][g]
+        if g == "dev" and not dev_checkout():
+            continue
+        entry = {"id": g, "default": g in CLEAN_DEFAULT, "count": len(its), "items": [public_item(i) for i in its[:200]],
+                 "more": max(0, len(its) - 200)}
+        doc["groups"].append(entry)
+    if shell:
+        doc["shell"] = {"rel": shell["rel"], "removed": shell["removed"], "state": shell["state"]}
+    doc["total"] = sum(len(plan["groups"][g]) for g in groups) + (1 if shell else 0)
+    return doc
+
+
+def clean_apply(groups, token=None, dry=False):
+    """Do the ticked groups in one restore point. All or nothing: any step
+    that can't be done puts back every step done before it, and when Hyprland
+    reads the result with a new error, everything goes back too."""
+    groups = [g for g in groups if g in CLEAN_GROUPS]
+    if not groups:
+        raise Refused("bad-args", "no groups")
+    with Lock():
+        plan = clean_plan(groups)
+        plugins = plugin_dirs()
+        shell = plan_shell(groups, plugins)
+        tok = plan_token(plan, groups, shell)
+        if token is not None and token != tok:
+            raise Refused("changed", "plan")
+        steps = [it for g in CLEAN_GROUPS if g in groups for it in plan["groups"][g]]
+        if shell:
+            steps.insert(0, shell)
+        if dry or not steps:
+            return {"ok": True, "dry": dry, "token": tok, "restore": None, "written": [], "moved": []}
+        touches_hypr = any((s["area"] == "config" and s["rel"].startswith("hypr/") and s["rel"].endswith(".lua")) or
+                           (s["area"] == "local" and s["rel"].startswith("state/omarchy/toggles/hypr/")) or
+                           (s["area"] == "dev" and s["rel"].startswith("default/hypr/")) for s in steps)
+        mode = error_probe() if touches_hypr else "none"
+        before = probe_errors(mode) if mode != "none" else []
+        tx = Transaction("clean", ", ".join(groups))
+        counts = {g: 0 for g in groups}
+        written, moved = [], []
+        try:
+            for s in steps:
+                if s["op"] == "write":
+                    tx.write(s["rel"], s["data"], s["expect"], area=s["area"])
+                    written.append(s["rel"])
+                else:
+                    p = user_path(s["rel"], s["area"], leaf_link=True)
+                    if not os.path.lexists(p) or tree_fp(p)[0] != s["fp"]:
+                        raise Refused("changed", s["rel"])
+                    tx.move((s["area"], s["rel"]), ("state", "moved/%s/%s/%s" % (tx.id, s["area"], s["rel"])))
+                    moved.append(s["rel"])
+                g = s.get("group") or ("plugins" if "plugins" in groups and s.get("removed") else "config")
+                counts[g] = counts.get(g, 0) + 1
+        except (Refused, OSError):
+            rollback(tx)
+            raise
+        tx.manifest["counts"] = counts
+        rid = tx.done()
+        res = {"ok": True, "restore": rid, "written": written, "moved": moved, "counts": counts, "verified": mode,
+               "baks": [os.path.relpath(b, HOME) for b in tx.baks]}
+        if mode != "none":
+            new = added_errors(before, probe_errors(mode))
+            if new:
+                rollback(tx)
+                if mode == "live":
+                    run(["hyprctl", "reload"], timeout=15)
+                return {"ok": False, "error": "hyprland-refused", "errors": [mask_secret(e)[:300] for e in new[:5]],
+                        "written": [], "moved": [], "restore": None, "verified": mode}
+        if tx.manifest.get("moves"):
+            save_json(os.path.join(STATE, "moved", rid, "manifest.json"), {
+                "id": rid, "time": tx.manifest["time"], "note": "Moved aside by Config Guard's full clean. "
+                "`config-guard undo %s` puts every one back where it was." % rid,
+                "moves": [{"from": "~/%s/%s" % (".config" if m["from"][0] == "config" else ".local", m["from"][1]),
+                           "here": m["to"][1].split("/", 2)[2], "kind": m["kind"], "fingerprint": m["fp"]}
+                          for m in tx.manifest["moves"]]})
+        after_change(tx.manifest)
+        return res
+
+
+# ---------------------------------------------------------------- system files (optional, root only through a terminal)
+#
+# Files pacman installed (/usr/bin, /usr/lib, /usr/share/omarchy, /etc, ...)
+# against pacman's own record of each installed package: the mtree in
+# /var/lib/pacman/local/<pkg>-<ver>/. Fast by default (size, mtime, type,
+# mode, link target; a file is hashed only when one of those differs);
+# --deep hashes every file. Putting files back needs root and the exact
+# installed package in the pacman cache; system-helper does that part, in a
+# terminal, after you type your password for sudo.
+
+SYS_ROOT = os.environ.get("CONFIGGUARD_SYSROOT") or "/"      # tests only; the root helper never reads it
+# Where the omarchy and omarchy-settings packages put Omarchy (docs/file-layout.md).
+# A dev link moves $OMARCHY_PATH, not the package's files.
+PKG_OMARCHY = "/usr/share/omarchy"
+_SYSMOD = []
+
+
+def sysmod():
+    """The root helper's read-only parts (mtree, desc, checks), loaded from
+    the file beside this one, so both read pacman's record the same way."""
+    if not _SYSMOD:
+        import importlib.machinery
+        import importlib.util
+        here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "system-helper")
+        loader = importlib.machinery.SourceFileLoader("configguard_system_helper", here)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        # no __pycache__ inside the plugin folder (it would show as a change)
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = keep
+        _SYSMOD.append(mod)
+    return _SYSMOD[0]
+
+
+def helper_path():
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "system-helper")
+
+
+def sysp(path):
+    return path if SYS_ROOT == "/" else os.path.join(SYS_ROOT, path.lstrip("/"))
+
+
+def omarchy_overrides():
+    """sha256 of every file Omarchy copies over a package's /etc file
+    ($OMARCHY_PATH/etc-overrides, cp -f by omarchy-settings' scriptlet).
+    An /etc file holding one of them is Omarchy's setting, not your edit."""
+    res = set()
+    d = os.path.join(OMARCHY_PATH, "etc-overrides")
+    for dp, _, fn in os.walk(d):
+        for n in fn:
+            p = os.path.join(dp, n)
+            if os.path.isfile(p) and not os.path.islink(p):
+                try:
+                    res.add(stream_sha(p))
+                except OSError:
+                    pass
+    return res
+
+
+def dev_checkout():
+    return OMARCHY_PATH != "/usr/share/omarchy" and os.path.isdir(os.path.join(OMARCHY_PATH, ".git"))
+
+
+def dev_status():
+    """A dev checkout (omarchy dev link): what differs from its own HEAD,
+    from git, locally. Untracked files are listed and never touched."""
+    code, so, _ = run(["git", "-C", OMARCHY_PATH, "status", "--porcelain=v1", "-z", "--untracked-files=all"], timeout=30)
+    if code != 0:
+        return {"ok": False}
+    changed, untracked = [], []
+    parts = so.split("\0")
+    i = 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        xy, path = e[:2], e[3:]
+        if xy[0] in "RC":
+            i += 1            # the old name follows a rename
+        if xy == "??":
+            untracked.append(path)
+        elif "D" in xy:
+            changed.append({"rel": path, "state": "missing"})
+        elif any(c in xy for c in "MTRCA"):
+            changed.append({"rel": path, "state": "modified"})
+    code, head, _ = run(["git", "-C", OMARCHY_PATH, "rev-parse", "--short", "HEAD"], timeout=5)
+    return {"ok": True, "head": head.strip(), "changed": changed[:300], "count": len(changed),
+            "untracked": untracked[:100], "untrackedCount": len(untracked)}
+
+
+def system_check(deep=False, progress=None, only=None):
+    """Every package's files against pacman's record. Returns the packages
+    with differences, each with its files, whether the exact package is in
+    the cache, and the files you added in Omarchy's folder."""
+    hm = sysmod()
+    pkgs = hm.local_packages(PACMAN_LOCAL)
+    dirs = restore_sources()
+    overrides = None
+    out_pkgs = []
+    total = 0
+    started = now()
+    for i, pkg in enumerate(pkgs):
+        if progress and (i % 25 == 0 or i == len(pkgs) - 1):
+            progress(i + 1, len(pkgs), pkg.name)
+        if only is not None and pkg.name not in only:
+            continue
+        try:
+            mt = hm.read_mtree(pkg.dir)
+        except hm.HelperError:
+            out_pkgs.append({"name": pkg.name, "version": pkg.version, "error": "no-mtree", "files": [], "count": 0})
+            continue
+        changes = []
+        for path, e in mt.items():
+            if e["type"] != "dir":
+                total += 1
+            r = hm.check(sysp(path), e, deep)
+            if not r:
+                continue
+            kind, _ = r
+            item = {"path": path, "state": kind, "type": e["type"]}
+            if path in pkg.backup:
+                item["backup"] = True
+            if hm.is_protected(path):
+                item["protected"] = True
+            if kind == "modified" and path.startswith("/etc/") and e["type"] == "file":
+                if overrides is None:
+                    overrides = omarchy_overrides()
+                try:
+                    if stream_sha(sysp(path)) in overrides:
+                        item.update(state="omarchy")       # Omarchy's own /etc setting
+                except OSError:
+                    pass
+            changes.append(item)
+        if changes:
+            cached = hm.find_cached(pkg, dirs)
+            offer = [c for c in changes if offered(c)]
+            out_pkgs.append({"name": pkg.name, "version": pkg.version, "arch": pkg.arch,
+                             "cached": os.path.basename(cached) if cached else "", "count": len(changes),
+                             "source": "" if not cached else "kept" if os.path.dirname(cached) == kept_dir() else "cache",
+                             "offered": len(offer), "etc": len([c for c in changes if c.get("backup") and offered(c, True)]),
+                             "files": changes[:300]})
+    added = omarchy_added() if only is None else []
+    doc = {"ok": True, "deep": deep, "packages": out_pkgs, "scanned": {"packages": len(pkgs), "files": total}, "kept": kept_summary(),
+           "added": added[:300], "addedCount": len(added), "omarchyPath": PKG_OMARCHY,
+           "seconds": round(now() - started, 2), "at": now()}
+    if dev_checkout():
+        doc["dev"] = dev_status()
+    return doc
+
+
+def omarchy_added():
+    """What no installed package owns inside $OMARCHY_PATH's package folder
+    (/usr/share/omarchy): pacman's files lists, read directly. A folder no
+    package owns is one entry (moved aside whole); a path a package owns as a
+    file but that is now a folder is the restore's to fix, not an addition."""
+    if not os.path.isdir(sysp(PKG_OMARCHY)):
+        return []
+    hm = sysmod()
+    prefix = PKG_OMARCHY.strip("/") + "/"
+    files, dirs = set(), set()
+    for pkg in hm.local_packages(PACMAN_LOCAL):
+        desc = hm.parse_desc(os.path.join(pkg.dir, "files"))
+        for f in desc.get("FILES") or []:
+            if f.startswith(prefix) or f == prefix:
+                (dirs if f.endswith("/") else files).add("/" + f.rstrip("/"))
+    added = []
+
+    def walk(d):
+        try:
+            names = sorted(os.listdir(sysp(d)))
+        except OSError:
+            return
+        for n in names:
+            path = d + "/" + n
+            full = sysp(path)
+            if os.path.isdir(full) and not os.path.islink(full):
+                if path in dirs:
+                    walk(path)
+                elif path not in files:
+                    added.append(path)
+            elif path not in files and path not in dirs:
+                added.append(path)
+    walk(PKG_OMARCHY)
+    return added
+
+
+# Omarchy's own packages, kept by Config Guard so a restore works offline even
+# after `paccache -r` or `pacman -Sc` emptied the pacman cache. Only these
+# (they own /usr/share/omarchy and /etc/skel); never other packages.
+KEEP_PKGS = ("omarchy", "omarchy-dev", "omarchy-settings", "omarchy-settings-dev")
+KEEP_VERSIONS = 2      # the installed version and the one before
+
+
+def kept_dir():
+    return os.path.join(STATE, "packages")
+
+
+def restore_sources():
+    """Where a package to restore from is looked for, in order: Config
+    Guard's kept copies, then pacman's cache (CacheDir in pacman.conf)."""
+    return [kept_dir()] + sysmod().cache_dirs(SYS_ROOT)
+
+
+def kept_index():
+    idx = load_json(os.path.join(kept_dir(), "index.json"), {})
+    return idx if isinstance(idx, dict) else {}
+
+
+def kept_summary():
+    idx = kept_index()
+    rows, total = [], 0
+    for f, r in sorted(idx.items(), key=lambda x: x[1].get("at", 0), reverse=True):
+        p = os.path.join(kept_dir(), f)
+        if not os.path.isfile(p):
+            continue
+        size = os.path.getsize(p)
+        total += size
+        rows.append({"name": r.get("name"), "version": r.get("version"), "size": size, "file": f})
+    return {"packages": rows, "bytes": total, "needed": keep_needed()}
+
+
+def keep_needed():
+    """Installed Omarchy packages whose exact version isn't kept yet."""
+    hm = sysmod()
+    idx = kept_index()
+    have = {(r.get("name"), r.get("version")) for r in idx.values()}
+    res = []
+    for name in KEEP_PKGS:
+        for d in glob.glob(os.path.join(PACMAN_LOCAL, name + "-[0-9]*")):
+            pkg = hm.package_at(d)
+            if pkg and pkg.name == name and (pkg.name, pkg.version) not in have:
+                res.append(pkg.ident())
+    return res
+
+
+def keep_packages():
+    """Copy the installed Omarchy packages from the pacman cache into
+    ~/.local/state/configguard/packages, each one checked first: it is that
+    exact name and version, and every file in it matches pacman's record of
+    what was installed. Keeps the current and the previous version."""
+    hm = sysmod()
+    idx = kept_index()
+    res = {"ok": True, "kept": [], "missing": [], "bad": []}
+    with Lock():
+        for name in KEEP_PKGS:
+            for d in glob.glob(os.path.join(PACMAN_LOCAL, name + "-[0-9]*")):
+                pkg = hm.package_at(d)
+                if not pkg or pkg.name != name:
+                    continue
+                if any(r.get("name") == name and r.get("version") == pkg.version and os.path.isfile(os.path.join(kept_dir(), f))
+                       for f, r in idx.items()):
+                    continue
+                src = hm.find_cached(pkg, hm.cache_dirs(SYS_ROOT))
+                if not src:
+                    res["missing"].append(pkg.ident())
+                    continue
+                mt = hm.read_mtree(pkg.dir)
+                every = [p for p, e in mt.items() if e["type"] in ("file", "link")]
+                work = tempfile.mkdtemp(prefix="keep-", dir=ensure_state_tmp())
+                try:
+                    hm.verified_payload(pkg, mt, every, [os.path.dirname(src)], work)
+                except hm.HelperError as ex:
+                    res["bad"].append({"pkg": pkg.ident(), "error": ex.code})
+                    continue
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+                ensure_dir(kept_dir())
+                dst = os.path.join(kept_dir(), os.path.basename(src))
+                tmp = dst + ".part"
+                shutil.copyfile(src, tmp)
+                if stream_sha(tmp) != stream_sha(src):
+                    os.unlink(tmp)
+                    res["bad"].append({"pkg": pkg.ident(), "error": "copy-differs"})
+                    continue
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, dst)
+                idx[os.path.basename(src)] = {"name": name, "version": pkg.version, "sha256": stream_sha(dst),
+                                              "size": os.path.getsize(dst), "at": now()}
+                res["kept"].append(pkg.ident())
+        # the current and the previous version of each, nothing older
+        for name in KEEP_PKGS:
+            mine = sorted(((r.get("at", 0), f) for f, r in idx.items() if r.get("name") == name), reverse=True)
+            for _, f in mine[KEEP_VERSIONS:]:
+                try:
+                    os.unlink(os.path.join(kept_dir(), f))
+                except OSError:
+                    pass
+                idx.pop(f, None)
+        if idx or os.path.isdir(kept_dir()):
+            save_json(os.path.join(kept_dir(), "index.json"), idx)
+    res.update(kept_summary())
+    return res
+
+
+def offered(c, etc=False):
+    """Whether a difference is put back by the system step: every kind
+    (content, missing, a link or folder in a file's place or the other way,
+    mode and owner, and a file only root can read), except a
+    machine-specific file or Omarchy's own /etc setting; pacman's backup=
+    files only when asked."""
+    if c.get("protected") or c["state"] == "omarchy":
+        return False
+    if c.get("backup") and not etc:
+        return False
+    return True
+
+
+def system_dir(pid):
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", pid or ""):
+        raise Refused("no-restore-point", pid or "")
+    return os.path.join(STATE, "system", pid)
+
+
+def system_status(pid):
+    r = load_json(os.path.join(system_dir(pid), "result.json"), None)
+    if isinstance(r, dict) and r.get("ok"):
+        return "applied" if r.get("action") == "apply" else "undone"
+    return "planned"
+
+
+def before_state(path):
+    return sysmod().plan_state(sysp(path))
+
+
+def system_plan(sel):
+    """What the root step will put back, checked as far as a user can: the
+    exact packages are found in the cache and every file in them matches
+    pacman's record. Writes ~/.local/state/configguard/system/<id>/plan.json."""
+    hm = sysmod()
+    sel = sel if isinstance(sel, dict) else {}
+    want = sel.get("packages")
+    etc = bool(sel.get("etc"))
+    only = None if want in (None, "all") else set(str(x) for x in want)
+    doc = system_check(False, None, only)
+    pid = new_restore_id()
+    d = system_dir(pid)
+    items, not_cached, bad, skipped = [], [], [], []
+    seen = set()
+    dirs = restore_sources()
+    for p in doc["packages"]:
+        if p.get("error"):
+            skipped.append({"name": p["name"], "why": p["error"]})
+            continue
+        pkg = hm.find_package(PACMAN_LOCAL, p["name"], p["version"])
+        mt = hm.read_mtree(pkg.dir)
+        # every difference, not only the first 300 the panel sees
+        rows = []
+        for path, e in mt.items():
+            r = hm.check(sysp(path), e, False)
+            if r:
+                c = {"path": path, "state": r[0], "type": e["type"], "backup": path in pkg.backup, "protected": hm.is_protected(path)}
+                if c["state"] == "modified" and path.startswith("/etc/"):
+                    match = next((x for x in p["files"] if x["path"] == path), None)
+                    if match and match["state"] == "omarchy":
+                        c.update(state="omarchy")
+                rows.append(c)
+        rows = [c for c in rows if offered(c, etc)]
+        if not rows:
+            continue
+        need = [c["path"] for c in rows if c["state"] != "perms" and c["type"] != "dir"]
+        if need and not hm.find_cached(pkg, dirs):
+            not_cached.append({"name": p["name"], "version": p["version"], "files": len(rows)})
+            continue
+        if need:
+            work = tempfile.mkdtemp(prefix="verify-", dir=ensure_state_tmp())
+            try:
+                hm.verified_payload(pkg, mt, need, dirs, work)
+            except hm.HelperError as ex:
+                bad.append({"name": p["name"], "version": p["version"], "error": ex.code, "detail": str(ex.detail)[:200]})
+                continue
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        for c in rows:
+            if c["path"] in seen:
+                continue          # a folder several packages own: once
+            seen.add(c["path"])
+            act = "perms" if c["state"] == "perms" else "restore-dir" if c["type"] == "dir" else "restore"
+            items.append({"pkg": p["name"], "version": p["version"], "path": c["path"], "action": act,
+                          "state": c["state"], "type": c["type"], "before": before_state(c["path"])})
+    if sel.get("added", True):
+        for path in omarchy_added():
+            items.append({"pkg": "", "version": "", "path": path, "action": "move-added", "state": "added",
+                          "before": before_state(path)})
+    res = {"ok": True, "id": pid, "items": len(items), "notCached": not_cached, "bad": bad, "skipped": skipped,
+           "packages": sorted(set(i["pkg"] for i in items if i["pkg"])), "added": len([i for i in items if i["action"] == "move-added"])}
+    if items:
+        ensure_dir(d)
+        plan = {"helper": sysmod().HELPER_VERSION, "id": pid, "created": now(), "omarchyPath": PKG_OMARCHY,
+                "items": items, "notCached": not_cached}
+        save_json(os.path.join(d, "plan.json"), plan)
+        res["plan"] = os.path.relpath(os.path.join(d, "plan.json"), HOME)
+    return res
+
+
+def ensure_state_tmp():
+    t = os.path.join(STATE, "tmp")
+    ensure_dir(t)
+    return t
+
+
+def run_helper(action, pid, force=False, echo=True):
+    """The root step: `sudo /usr/bin/python3 -I system-helper <action> <plan>`.
+    Its output goes to the terminal; the last line is its result."""
+    if os.geteuid() == 0:
+        raise Refused("as-root")
+    plan = os.path.join(system_dir(pid), "plan.json")
+    if not os.path.isfile(plan):
+        raise Refused("no-restore-point", pid)
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    if SYS_ROOT != "/":
+        # tests: a fake system, nothing run as root
+        cmd = [sys.executable, helper_path(), action, plan, "--sysroot=" + SYS_ROOT]
+    else:
+        if not sys.stdin.isatty():
+            raise Refused("needs-terminal", pid)
+        cmd = ["sudo", py, "-I", helper_path(), action, plan]
+    if force:
+        cmd.append("--force")
+    res = None
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    except OSError as ex:
+        raise Refused("system-failed", str(ex))
+    for line in p.stdout:
+        if line.startswith("CONFIGGUARD-RESULT "):
+            try:
+                res = json.loads(line[len("CONFIGGUARD-RESULT "):])
+            except ValueError:
+                res = None
+        elif echo:
+            sys.stdout.write("  " + dim(line))
+            sys.stdout.flush()
+    p.wait()
+    return res or {"ok": False, "error": "system-failed", "detail": "sudo or the helper stopped (exit %d)" % p.returncode}
+
+
+def write_last(obj):
+    try:
+        save_json(os.path.join(STATE, "system", "last.json"), dict(obj, time=now()))
+    except OSError:
+        pass
+
+
+def system_apply(pid, of=None, ask_first=True):
+    """The terminal side: show what the plan puts back, ask, run sudo, and
+    record the result so Undo (here or in the panel) can find it."""
+    plan = load_json(os.path.join(system_dir(pid), "plan.json"), None)
+    if not isinstance(plan, dict):
+        raise Refused("no-restore-point", pid)
+    if system_status(pid) != "planned":
+        raise Refused("already-applied", pid)
+    items = plan.get("items") or []
+    by = {}
+    for it in items:
+        by.setdefault(it["pkg"] or "(added to Omarchy's folder)", []).append(it)
+    print(bold("System files to put back exactly as the installed packages shipped them"))
+    for k in sorted(by):
+        its = by[k]
+        ver = its[0]["version"]
+        print("  " + bold(k) + (dim(" " + ver) if ver else "") + dim("  %d file%s" % (len(its), "" if len(its) == 1 else "s")))
+        for it in its[:12]:
+            word = {"restore": "restore", "restore-dir": "restore folder", "perms": "fix permissions",
+                    "move-added": "move aside"}.get(it["action"], it["action"])
+            print("    %-15s %s" % (word, it["path"]))
+        if len(its) > 12:
+            print(dim("    … and %d more" % (len(its) - 12)))
+    for nc in plan.get("notCached") or []:
+        print(amber("  %s %s isn't in the pacman cache, so its files are left alone (config-guard system-reinstall %s)"
+                    % (nc["name"], nc["version"], nc["name"])))
+    print(dim("Your current copies are kept in ~/.local/state/configguard/system/%s/backup first (config-guard undo)." % pid))
+    if ask_first and not ask("Put back %d system file%s? sudo asks for your password." % (len(items), "" if len(items) == 1 else "s")):
+        print("Nothing changed.")
+        write_last({"id": pid, "ok": False, "error": "cancelled"})
+        return {"ok": False, "error": "cancelled"}
+    res = run_helper("apply", pid)
+    if not res.get("ok"):
+        print(red("✗ Nothing was changed: ") + REFUSED_EN.get(res.get("error"), res.get("error") or "") +
+              (dim("  (" + str(res.get("detail")) + ")") if res.get("detail") else ""))
+        write_last({"id": pid, "ok": False, "error": res.get("error"), "detail": res.get("detail", "")})
+        return res
+    rid = None
+    with Lock():
+        m = None
+        if of:
+            try:
+                m = load_restore(of)
+            except Refused:
+                m = None
+            if m is not None and m.get("undone"):
+                m = None          # the clean was undone meanwhile: the system step gets its own restore point
+        if m is not None:
+            m["system"] = pid
+            m.setdefault("counts", {})["system"] = len(res.get("restored") or [])
+            save_json(os.path.join(restore_dir(), m["id"], "manifest.json"), m)
+            rid = m["id"]
+        else:
+            tx = Transaction("system", "%d system files" % len(items))
+            tx.manifest["system"] = pid
+            tx.manifest["counts"] = {"system": len(res.get("restored") or [])}
+            rid = tx.done()
+    print(green("✓ Put back %d system file%s." % (len(res.get("restored") or []), "" if len(res.get("restored") or []) == 1 else "s"))
+          + dim("  Undo: config-guard undo %s" % rid))
+    write_last({"id": pid, "ok": True, "restore": rid, "restored": len(res.get("restored") or [])})
+    return dict(res, restore=rid)
+
+
+def system_reinstall(names):
+    """The fallback when the exact package isn't cached: pacman -S, which
+    needs the network and installs the repository's version. Only after you
+    say yes in a terminal; never done for you."""
+    hm = sysmod()
+    if not sys.stdin.isatty():
+        raise Refused("needs-terminal")
+    rows = []
+    for n in names:
+        if not hm.NAME_RE.match(n):
+            raise Refused("bad-args", n)
+        inst = next((p for p in hm.local_packages(PACMAN_LOCAL) if p.name == n), None)
+        code, so, _ = run(["pacman", "-Si", n], timeout=20)
+        repo = ""
+        for line in so.split("\n"):
+            if line.startswith("Version"):
+                repo = line.split(":", 1)[1].strip()
+                break
+        rows.append((n, inst.version if inst else "?", repo or "?"))
+    print(bold("Reinstall from the repository (needs the network):"))
+    for n, iv, rv in rows:
+        same = iv == rv
+        print("  %-30s installed %s  ·  repository %s%s" % (n, iv, rv, "" if same else amber("  (a different version)")))
+    print(dim("pacman downloads each package and writes every one of its files again; /etc files you edited are kept "
+              "and the package's copy is saved as .pacnew."))
+    if not ask("Run sudo pacman -S %s ?" % " ".join(names)):
+        print("Nothing changed.")
+        return 1
+    return subprocess.call(["sudo", "pacman", "-S"] + names)
+
+
 # ---------------------------------------------------------------- the terminal (works when Hyprland won't start)
 
 class C:
@@ -2448,6 +3899,7 @@ def doctor(args):
         print(dim("Last change by Config Guard: %s %s (%s)  →  config-guard undo" % (rp[0]["action"], rp[0]["label"], when(rp[0]["time"]))))
     print()
     print(dim("config-guard status | diff <file> | reset <file|app|all> | undo | healthy-restore <file> | history <file>"))
+    print(dim("config-guard clean [--groups …] [--system] [--dry-run]  ·  system-check [--deep]"))
     return 0 if not h["hyprland"]["errors"] and sh["ok"] else 2
 
 
@@ -2548,6 +4000,187 @@ def cli_reset(args):
     return report_write(res)
 
 
+GROUP_EN = {"config": "Omarchy's configs in ~/.config, reset", "extras": "Your files in Omarchy's folders, moved aside",
+            "plugins": "Third-party plugins, disabled and moved aside", "local": "Omarchy's files in ~/.local, reset",
+            "launchers": "Web apps and TUIs you added, moved aside", "dev": "Your Omarchy checkout, back to its HEAD (git)"}
+WHY_EN = {"guarded": "monitors.lua: reset it on its own (config-guard reset hypr/monitors.lua)",
+          "required": "your Hyprland config still loads it", "theme-in-use": "the theme you use now",
+          "linked": "a symlink; never written through", "blocked": "a folder on the way is a file",
+          "unreadable": "can't be read"}
+
+
+def describe_step(it):
+    where = {"config": "~/.config/", "local": "~/.local/", "dev": "$OMARCHY_PATH/"}.get(it["area"], "")
+    if it["op"] == "move":
+        what = "move aside" if not it.get("plugin") else "disable + move aside"
+        extra = dim("  (%s, %d file%s)" % (it["kind"], it.get("count", 1), "" if it.get("count", 1) == 1 else "s")) if it["kind"] == "dir" else ""
+        return "%-20s %s%s%s" % (what, where, it["rel"], extra)
+    what = "restore" if it.get("state") == "missing" else "reset"
+    return "%-20s %s%s%s" % (what, where, it["rel"], dim("  (your secrets/identity kept)") if it.get("why") == "identity" else "")
+
+
+def print_clean(doc, groups):
+    for g in doc["groups"]:
+        on = g["id"] in groups
+        mark = green("[x]") if on else dim("[ ]")
+        print("%s %s  %s" % (mark, bold(GROUP_EN[g["id"]]), dim(str(g["count"]))))
+        if not on:
+            continue
+        for it in g["items"][:15]:
+            print("      " + describe_step(it))
+        if g["count"] > 15:
+            print(dim("      … and %d more" % (g["count"] - 15)))
+    if doc.get("shell"):
+        sh = doc["shell"]
+        print("      " + "%-20s ~/.config/omarchy/shell.json" % "reset" +
+              (dim("  (removes %s; Config Guard keeps its own place)" % ", ".join(sh["removed"])) if sh["removed"] else
+               dim("  (Config Guard keeps its own place)")))
+    for sk in doc.get("skipped") or []:
+        print(amber("  kept ") + sk["rel"] + dim("  " + WHY_EN.get(sk["why"], sk["why"])))
+    ls = doc.get("listed") or {}
+    if ls.get("apps"):
+        print(dim("  Left alone: %d launcher%s from other apps in ~/.local/share/applications" % (len(ls["apps"]), "" if len(ls["apps"]) == 1 else "s")))
+    if ls.get("bin"):
+        print(dim("  Left alone: ~/.local/bin (%s): Omarchy ships nothing there" % ", ".join(ls["bin"][:8]) + (" …" if len(ls["bin"]) > 8 else "")))
+    if ls.get("toggles"):
+        print(dim("  Left alone: %s in ~/.local/state/omarchy/toggles/hypr (written by Omarchy's own commands)" % ", ".join(ls["toggles"][:6])))
+    if ls.get("state"):
+        print(dim("  Left alone: Omarchy's state in ~/.local/state/omarchy (%d files: migrations, theme, markers)" % ls["state"]))
+
+
+def print_system(doc, etc=False):
+    pk = [p for p in doc["packages"] if not p.get("error")]
+    print(bold("System files") + dim("  %d packages, %d files checked%s in %.1fs" % (
+        doc["scanned"]["packages"], doc["scanned"]["files"], " (deep)" if doc["deep"] else "", doc["seconds"])))
+    k = doc.get("kept") or {}
+    if k.get("packages"):
+        print(dim("  Kept for offline restore: %s (%.1f MB)" % (", ".join("%s %s" % (p["name"], p["version"]) for p in k["packages"]),
+                                                            k["bytes"] / 1048576.0)))
+    if not pk and not doc.get("added") and not (doc.get("dev") or {}).get("count"):
+        print(green("  ✓ Every file pacman installed matches its package"))
+    for p in pk:
+        print("  " + bold(p["name"]) + dim(" " + p["version"]) + ("" if p["cached"] else amber("  · not in the pacman cache")))
+        for f in p["files"][:12]:
+            tag = {"modified": red("modified"), "missing": red("missing "), "perms": amber("perms   "), "type": red("replaced"),
+                   "omarchy": dim("omarchy "), "unreadable": dim("unread. ")}.get(f["state"], f["state"])
+            note = ""
+            if f.get("protected"):
+                note = dim("  (this machine's own file: never restored here)")
+            elif f["state"] == "omarchy":
+                note = dim("  (Omarchy's setting, kept)")
+            elif f.get("backup"):
+                note = dim("  (a config file you may have edited: only with --etc)")
+            print("    %s %s%s" % (tag, f["path"], note))
+        if p["count"] > 12:
+            print(dim("    … and %d more" % (p["count"] - 12)))
+    if doc.get("added"):
+        print("  " + bold("Added to %s" % doc["omarchyPath"]) + dim("  %d (no package owns them)" % doc["addedCount"]))
+        for a in doc["added"][:12]:
+            print("    + " + a)
+    dv = doc.get("dev")
+    if dv and dv.get("ok"):
+        print("  " + bold("Dev checkout %s" % OMARCHY_PATH) + dim("  HEAD %s, %d changed, %d untracked (untracked are never touched)"
+                                                              % (dv["head"], dv["count"], dv["untrackedCount"])))
+        for c in dv["changed"][:12]:
+            print("    %s %s" % (red("modified") if c["state"] == "modified" else red("missing "), c["rel"]))
+
+
+def keep_quietly():
+    """Keep Omarchy's own packages before looking (cheap when already kept)."""
+    try:
+        if keep_needed():
+            keep_packages()
+    except (Refused, OSError):
+        pass
+
+
+def cli_system_check(args):
+    keep_quietly()
+    deep = "--deep" in args
+    prog = (lambda i, n, name: sys.stderr.write("\r" + dim("checking %d/%d %s" % (i, n, name[:30])) + " " * 20)) \
+        if sys.stderr.isatty() else None
+    doc = system_check(deep, prog)
+    if prog:
+        sys.stderr.write("\r" + " " * 70 + "\r")
+    print_system(doc, "--etc" in args)
+    bad = [p for p in doc["packages"] if any(offered(f, "--etc" in args) for f in p["files"])]
+    if bad or doc.get("added"):
+        print(dim("Put back: config-guard clean --groups none --system" + (" --etc" if "--etc" in args else "")))
+    return 0 if not bad else 2
+
+
+def cli_clean(args):
+    groups = list(CLEAN_DEFAULT)
+    if "--groups" in args:
+        v = args[args.index("--groups") + 1] if args.index("--groups") + 1 < len(args) else ""
+        groups = [] if v in ("none", "") else [g.strip() for g in v.split(",") if g.strip()]
+        badg = [g for g in groups if g not in CLEAN_GROUPS or g == "dev"]
+        if badg:
+            print("unknown group: %s (groups: %s, or none)" % (", ".join(badg), ",".join(CLEAN_GROUPS[:-1])))
+            return 1
+    system = "--system" in args
+    etc = "--etc" in args
+    yes = "--yes" in args
+    dry = "--dry-run" in args
+    if system and dev_checkout():
+        groups.append("dev")
+    doc = clean_preview(groups)
+    print(bold("Full clean") + dim("  ·  Omarchy " + doc["omarchy"]))
+    print_clean(doc, groups)
+    sysdoc = None
+    if system:
+        keep_quietly()
+        print()
+        prog = (lambda i, n, name: sys.stderr.write("\r" + dim("checking %d/%d %s" % (i, n, name[:30])) + " " * 20)) \
+            if sys.stderr.isatty() else None
+        sysdoc = system_check("--deep" in args, prog)
+        if prog:
+            sys.stderr.write("\r" + " " * 70 + "\r")
+        print_system(sysdoc, etc)
+    n_sys = 0
+    if sysdoc:
+        n_sys = sum(len([f for f in p["files"] if offered(f, etc)]) for p in sysdoc["packages"] if not p.get("error")) + \
+            len(sysdoc.get("added") or [])
+    if doc["total"] == 0 and n_sys == 0:
+        print(green("Nothing to clean."))
+        return 0
+    if dry:
+        return 0
+    print()
+    print(dim("Nothing is deleted: moved things go to ~/.local/state/configguard/moved/, every reset file has a restore "
+              "point, and one `config-guard undo` puts it all back."))
+    if not yes and not ask("Clean %d thing%s%s?" % (doc["total"], "" if doc["total"] == 1 else "s",
+                                                   (" and put back up to %d system file%s" % (n_sys, "" if n_sys == 1 else "s")) if n_sys else "")):
+        print("Nothing changed.")
+        return 1
+    rid = None
+    if doc["total"]:
+        res = clean_apply(groups, doc["token"])
+        if not res.get("ok"):
+            print(red("✗ Hyprland refused the result, so nothing was changed:"))
+            for e in res.get("errors") or []:
+                print("  " + e)
+            return 2
+        rid = res["restore"]
+        c = res["counts"]
+        print(green("✓ Cleaned.") + dim("  %d reset, %d moved aside  ·  undo: config-guard undo %s" % (
+            len(res["written"]), len(res["moved"]), rid)))
+    if n_sys:
+        plan = system_plan({"packages": "all", "etc": etc, "added": True})
+        for nc in plan["notCached"]:
+            print(amber("! %s %s isn't in the pacman cache: its files can't be put back offline. "
+                        "config-guard system-reinstall %s reinstalls it from the network." % (nc["name"], nc["version"], nc["name"])))
+        for b in plan["bad"]:
+            print(red("✗ %s %s in the cache doesn't match what pacman installed (%s); it was not used." % (b["name"], b["version"], b["error"])))
+        if plan["items"]:
+            if not sys.stdin.isatty() and SYS_ROOT == "/":
+                print(amber("The system step needs a terminal (sudo): config-guard system-apply %s%s" % (plan["id"], (" --of " + rid) if rid else "")))
+                return 0
+            r2 = system_apply(plan["id"], of=rid, ask_first=False)
+            return 0 if r2.get("ok") else 3
+    return 0
+
+
 def report_write(res):
     if res.get("ok"):
         print(green("✓ Done.") + dim("  Restore point %s  ·  undo: config-guard undo" % res.get("restore")))
@@ -2589,9 +4222,29 @@ def main(argv):
             return cli_history(args)
         if cmd == "reset" and "--json" not in args:
             return cli_reset(args)
+        if cmd == "clean" and "--json" not in args:
+            return cli_clean(args)
+        if cmd == "system-check" and "--json" not in args:
+            return cli_system_check(args)
+        if cmd == "system-apply":
+            pid = next((a for a in args if not a.startswith("--") and a != (args[args.index("--of") + 1] if "--of" in args else None)), "")
+            of = args[args.index("--of") + 1] if "--of" in args else None
+            if not sys.stdin.isatty() and SYS_ROOT == "/":
+                print("system-apply needs a terminal: sudo asks for your password there.")
+                return 3
+            r = system_apply(pid, of=of, ask_first="--yes" not in args)
+            return 0 if r.get("ok") else 3
+        if cmd == "system-reinstall":
+            return system_reinstall([a for a in args if not a.startswith("--")])
         if cmd == "undo" and "--json" not in args:
-            res = undo(next((a for a in args if not a.startswith("--")), None), force="--force" in args)
-            print(green("✓ Undone: ") + ", ".join(res["files"]) + dim("  (this can be undone too: config-guard undo)"))
+            force = "--force" in args
+            res = undo(next((a for a in args if not a.startswith("--")), None), force=force,
+                       system_runner=lambda pid: run_helper("undo", pid, force=force))
+            names = res["files"] + res.get("moved", []) + res.get("system", [])
+            shown = ", ".join(names[:12]) + (" … +%d" % (len(names) - 12) if len(names) > 12 else "")
+            print(green("✓ Undone: ") + shown + dim("  (this can be undone too: config-guard undo)"))
+            if res.get("system") is not None:
+                write_last({"ok": True, "undo": True, "restore": res["restore"]})
             return 0
         if cmd == "healthy-restore" and "--json" not in args:
             rels = [a for a in args if not a.startswith("--")]
@@ -2630,6 +4283,29 @@ def main(argv):
         if cmd == "undo":
             rid = next((a for a in args if not a.startswith("--")), None)
             return js(undo(rid))
+        if cmd == "clean-preview":
+            groups = json.loads(args[args.index("--json") + 1]) if len(args) > args.index("--json") + 1 else list(CLEAN_DEFAULT)
+            if not isinstance(groups, list):
+                raise Refused("bad-args")
+            return js(clean_preview([str(g) for g in groups]))
+        if cmd == "clean":
+            # clean --json <groups-json> <token>
+            i = args.index("--json")
+            groups = json.loads(args[i + 1])
+            token = args[i + 2] if len(args) > i + 2 else None
+            if not isinstance(groups, list) or not token:
+                raise Refused("bad-args")
+            return js(clean_apply([str(g) for g in groups], token))
+        if cmd == "system-check":
+            prog = (lambda i, n, name: out({"progress": i, "total": n, "pkg": name})) if "--progress" in args else None
+            return js(system_check("--deep" in args, prog))
+        if cmd == "system-plan":
+            sel = json.loads(args[args.index("--json") + 1])
+            return js(system_plan(sel))
+        if cmd == "keep-packages":
+            return js(keep_packages())
+        if cmd == "system-last":
+            return js(load_json(os.path.join(STATE, "system", "last.json"), {"ok": False, "error": "none"}))
         if cmd == "healthy-restore" and "--many" in args:
             items = json.loads(args[args.index("--many") + 1])
             if not isinstance(items, dict) or not items:
@@ -2666,14 +4342,16 @@ def main(argv):
         if cmd in ("-h", "--help", "help"):
             print(__doc__.strip())
             print("\ncommands: doctor (default) | status | diff <file> | reset <file|app|all> [--keep ids] [--dry-run] [--yes]\n"
-                  "          undo [id] [--force] | healthy-restore <file> | history <file> | merge <file>")
+                  "          undo [id] [--force] | healthy-restore <file> | history <file> | merge <file>\n"
+                  "          clean [--groups config,extras,plugins,local,launchers|none] [--system] [--etc] [--dry-run] [--yes]\n"
+                  "          system-check [--deep] [--etc] | system-apply <id> [--of <restore id>] | system-reinstall <pkg...>")
             return 0
         if cmd in ("--version", "version"):
             print(VERSION)
             return 0
     except Refused as e:
         if "--json" in args or cmd in ("scan", "state", "health", "file", "preview", "healthy", "move-extra", "open",
-                                         "install-cli", "restore-points"):
+                                         "install-cli", "restore-points", "clean-preview", "system-plan", "system-last"):
             return js({"ok": False, "error": e.code, "detail": str(e.detail)[:200]})
         print(red("Refused: ") + REFUSED_EN.get(e.code, e.code) + (dim("  (" + str(e.detail) + ")") if e.detail else ""))
         return 3
@@ -2713,6 +4391,23 @@ REFUSED_EN = {
     "outside": "that path is outside ~/.config",
     "unreadable": "that file can't be read",
     "bad-args": "bad arguments",
+    "needs-terminal": "this needs a terminal: sudo asks for your password there",
+    "as-root": "run Config Guard as yourself, not as root; it asks sudo for the one step that needs it",
+    "already-applied": "that system step already ran",
+    "copy-differs": "a copy across disks didn't match the original, so nothing was moved",
+    "system-failed": "the system step stopped before it finished; nothing was changed",
+    "not-cached": "that exact package isn't in the pacman cache",
+    "tampered": "a file in the cached package doesn't match what pacman installed, so the package was not used",
+    "wrong-package": "the cached package isn't the version pacman installed",
+    "changed-system": "a system file changed since you looked",
+    "protected": "that file belongs to this machine (users, disks, boot) and is never restored here",
+    "no-extractor": "neither bsdtar nor tar is installed",
+    "extract-failed": "the cached package couldn't be read",
+    "backup-damaged": "the backup of your system files is damaged, so nothing was changed",
+    "undo-incomplete": "some system files couldn't be put back",
+    "no-record": "there is no record of that system step",
+    "not-in-package": "the package doesn't ship that file",
+    "cancelled": "cancelled",
 }
 
 
@@ -2728,6 +4423,12 @@ def selftest():
     ok &= explain({"msg": "attempt to call a nil value (field 'bnd')"}, 'o.bnd("SUPER + A", nil, "x")')["name"] == "o.bnd"
     ok &= added_errors(["a", "b"], ["b", "b", "c"]) == ["b", "c"]
     ok &= valid_rel("hypr/bindings.lua") and not valid_rel("../x") and not valid_rel("/etc/passwd") and not valid_rel("a/../b")
+    hm = sysmod()
+    ok &= hm.unescape("my\\040notes\\075x") == "my notes=x" and hm.is_protected("/etc/passwd") and not hm.is_protected("/usr/bin/ls")
+    cfg = {"bar": {"id": "a.bar", "layout": {"right": [{"id": "w", "x": 1}, {"id": "omarchy.clock"}]}}, "plugins": [{"id": "w"}]}
+    shell_disable(cfg, "w", {"kinds": ["bar-widget"], "omarchy": {"clonedFrom": "omarchy.weather"}})
+    shell_disable(cfg, "a.bar", {"kinds": ["bar"]})
+    ok &= cfg == {"bar": {"layout": {"right": [{"id": "omarchy.weather", "x": 1}, {"id": "omarchy.clock"}]}}, "plugins": []}
     print("selftest " + ("ok" if ok else "FAILED"))
     return 0 if ok else 1
 

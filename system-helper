@@ -1,0 +1,1019 @@
+#!/usr/bin/env python3
+"""Config Guard system helper. Python 3 standard library only.
+
+The only part of Config Guard that ever runs as root, and only when you ask
+for it in a terminal (`config-guard system-apply`, which runs
+`sudo /usr/bin/python3 -I <this file> apply <plan.json>`).
+
+What it does as root, and nothing else:
+  apply <plan.json>  puts back the files the plan names, exactly as the
+                     installed package shipped them. For every file it reads
+                     pacman's own record (/var/lib/pacman/local/<pkg>-<ver>/
+                     mtree) itself, extracts that exact package from the
+                     pacman cache into a root-only folder, and checks the
+                     sha256 of every extracted file against the record before
+                     anything is written. Your edited files are copied into
+                     the plan's folder first (backup/), so it can be undone.
+  undo <plan.json>   puts your files back from that backup, after checking
+                     each against the root-only record written by apply.
+
+It never downloads, never runs pacman, never follows a symlink it did not
+expect, and refuses the whole plan when any file changed since you looked.
+
+The rest of Config Guard imports the read-only parts of this file (mtree and
+desc parsing, the checks) to show what differs, without root.
+"""
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HELPER_VERSION = 1
+
+# Files that describe this one machine (users, disks, hostname, boot,
+# locale, package manager setup). Their package copy is only a template:
+# putting it back can lock you out or stop the machine from booting. Listed,
+# never restored here.
+PROTECTED = {
+    "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow", "/etc/passwd-", "/etc/group-",
+    "/etc/shadow-", "/etc/gshadow-", "/etc/subuid", "/etc/subgid", "/etc/fstab", "/etc/crypttab",
+    "/etc/hostname", "/etc/hosts", "/etc/machine-id", "/etc/localtime", "/etc/locale.gen", "/etc/locale.conf",
+    "/etc/vconsole.conf", "/etc/sudoers", "/etc/mkinitcpio.conf", "/etc/pacman.conf", "/etc/pacman.d/mirrorlist",
+    "/etc/resolv.conf", "/etc/shells", "/etc/default/limine", "/etc/kernel/cmdline", "/etc/omarchy.conf",
+    "/etc/environment", "/etc/nsswitch.conf", "/etc/securetty", "/etc/login.defs",
+}
+PROTECTED_PREFIX = ("/etc/sudoers.d/", "/etc/pacman.d/gnupg/", "/etc/ssh/ssh_host_", "/etc/pam.d/",
+                    "/etc/security/", "/etc/NetworkManager/system-connections/", "/boot/", "/efi/")
+# pacman keeps these in the archive, never on disk
+META = re.compile(r"^\./\.")
+PKG_EXTS = (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz", ".pkg.tar.bz2", ".pkg.tar.lz4", ".pkg.tar.lrz",
+            ".pkg.tar.lzo", ".pkg.tar.Z", ".pkg.tar")
+NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+VER_RE = re.compile(r"^(?:\d+:)?[A-Za-z0-9._+~]+-[0-9.]+$")
+ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+
+
+class HelperError(Exception):
+    def __init__(self, code, detail=""):
+        Exception.__init__(self, code)
+        self.code = code
+        self.detail = detail
+
+
+def is_protected(path):
+    return path in PROTECTED or path.startswith(PROTECTED_PREFIX)
+
+
+# ---------------------------------------------------------------- pacman's local database
+
+def parse_desc(path):
+    """pacman's desc file: %KEY% then one value per line, a blank line ends it."""
+    res = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return res
+    key = None
+    for line in lines:
+        if line.startswith("%") and line.endswith("%") and len(line) > 2:
+            key = line[1:-1]
+            res[key] = []
+        elif line == "":
+            key = None
+        elif key:
+            res[key].append(line)
+    return res
+
+
+class Pkg(object):
+    __slots__ = ("name", "version", "arch", "dir", "backup")
+
+    def __init__(self, name, version, arch, d, backup):
+        self.name, self.version, self.arch, self.dir, self.backup = name, version, arch, d, backup
+
+    def ident(self):
+        return "%s-%s" % (self.name, self.version)
+
+
+def local_packages(local_dir):
+    """Every installed package, from /var/lib/pacman/local/<name>-<ver>/desc."""
+    try:
+        names = sorted(os.listdir(local_dir))
+    except OSError:
+        return []
+    res = []
+    for n in names:
+        p = package_at(os.path.join(local_dir, n))
+        if p:
+            res.append(p)
+    return res
+
+
+def package_at(d):
+    """One installed package from its folder in pacman's local database."""
+    if os.path.islink(d) or not os.path.isdir(d):
+        return None
+    desc = parse_desc(os.path.join(d, "desc"))
+    name = (desc.get("NAME") or [""])[0]
+    ver = (desc.get("VERSION") or [""])[0]
+    if not name or not ver or os.path.basename(d) != name + "-" + ver or not NAME_RE.match(name) or not VER_RE.match(ver):
+        return None
+    backup = set()
+    for b in desc.get("BACKUP") or []:
+        p = b.split("\t")[0]
+        if p:
+            backup.add("/" + p.lstrip("/"))
+    return Pkg(name, ver, (desc.get("ARCH") or ["any"])[0], d, backup)
+
+
+def find_package(local_dir, name, version):
+    if not NAME_RE.match(name or "") or not VER_RE.match(version or ""):
+        return None
+    return package_at(os.path.join(local_dir, name + "-" + version))
+
+
+def unescape(s):
+    """mtree escapes bytes as \\ooo (octal), libarchive's way."""
+    if "\\" not in s:
+        return s
+    out = bytearray()
+    i = 0
+    raw = s.encode("utf-8", "surrogateescape")
+    while i < len(raw):
+        c = raw[i]
+        if c == 0x5c and i + 4 <= len(raw) and re.match(rb"[0-7]{3}", raw[i + 1:i + 4]):
+            out.append(int(raw[i + 1:i + 4], 8) & 0xFF)
+            i += 4
+        elif c == 0x5c and i + 1 < len(raw) and raw[i + 1] == 0x5c:
+            out.append(0x5c)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return out.decode("utf-8", "surrogateescape")
+
+
+def read_mtree(pkg_dir):
+    """pacman's record of what a package installed: {"/usr/bin/x": entry}.
+    entry: type (file|link|dir), mode (int), uid, gid, size, time, sha256, link."""
+    path = os.path.join(pkg_dir, "mtree")
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except (OSError, EOFError, ValueError):
+        raise HelperError("no-mtree", path)
+    defaults = {}
+    res = {}
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if parts[0] == "/set":
+            for kv in parts[1:]:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    defaults[k] = v
+            continue
+        if parts[0] == "/unset":
+            for k in parts[1:]:
+                defaults.pop(k, None)
+            continue
+        name = parts[0]
+        if META.match(name) or not name.startswith("./"):
+            continue
+        kv = dict(defaults)
+        for item in parts[1:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                kv[k] = v
+        p = "/" + unescape(name[2:])
+        if "/../" in p + "/" or "//" in p:
+            continue
+        e = {"type": kv.get("type", "file"), "uid": int(kv.get("uid", "0")), "gid": int(kv.get("gid", "0")),
+             "mode": int(kv.get("mode", "644"), 8) & 0o7777}
+        if "size" in kv:
+            e["size"] = int(kv["size"])
+        if "time" in kv:
+            try:
+                e["time"] = float(kv["time"])
+            except ValueError:
+                pass
+        if "sha256digest" in kv:
+            e["sha256"] = kv["sha256digest"].lower()
+        if "link" in kv:
+            e["link"] = unescape(kv["link"])
+        res[p] = e
+    return res
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def current_state(full):
+    """What is at a path now, as one comparable string."""
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return "link:" + os.readlink(full)
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    if not stat.S_ISREG(st.st_mode):
+        return "special"
+    try:
+        return "sha:" + sha_file(full)
+    except OSError:
+        return "unreadable"
+
+
+def file_stamp(full):
+    """For a file this user can't read: its size and mtime, to notice a change."""
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return "missing"
+    return "stat:%d:%d" % (st.st_size, st.st_mtime_ns)
+
+
+def tree_state(full):
+    """A folder (never followed) as one string: every entry's type, mode,
+    owner, size, mtime and link target. Sizes and times, not contents, so a
+    user and root compute the same answer for files only root can read."""
+    rows = []
+    for dp, dn, fn in os.walk(full, followlinks=False):
+        dn.sort()
+        for n in [""] + sorted(fn) + sorted(d for d in dn if os.path.islink(os.path.join(dp, d))):
+            p = os.path.join(dp, n) if n else dp
+            st = os.lstat(p)
+            r = os.path.relpath(p, full)
+            if stat.S_ISLNK(st.st_mode):
+                rows.append(["L", r, os.readlink(p), st.st_uid, st.st_gid])
+            else:
+                rows.append([stat.S_IFMT(st.st_mode), r, stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid,
+                             0 if stat.S_ISDIR(st.st_mode) else st.st_size, 0 if stat.S_ISDIR(st.st_mode) else st.st_mtime_ns])
+    return "tree:" + hashlib.sha256(json.dumps(rows).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def plan_state(full):
+    """What a plan records about a path, to notice a change before writing:
+    a file's sha256 (size+mtime when unreadable), a link's target, a whole
+    folder's tree_state, or missing."""
+    st = current_state(full)
+    if st == "dir":
+        return tree_state(full)
+    if st == "unreadable":
+        return file_stamp(full)
+    return st
+
+
+def same_state(full, before):
+    if isinstance(before, str) and before.startswith("stat:"):
+        return file_stamp(full) == before
+    if isinstance(before, str) and before.startswith("tree:"):
+        return os.path.isdir(full) and not os.path.islink(full) and tree_state(full) == before
+    return current_state(full) == before
+
+
+def check(full, e, deep=False):
+    """Compare one path with its mtree entry. Returns None when it matches,
+    else (kind, detail): missing | type | modified | perms | unreadable.
+    Fast by default: a regular file whose size and mtime match pacman's record
+    is taken as unchanged (pacman extracts with the archive's mtime); deep (or
+    any mismatch) hashes it."""
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", "")
+    except OSError as ex:
+        return ("unreadable", str(ex))
+    t = e["type"]
+    if t == "dir":
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return ("type", "dir")
+        if stat.S_IMODE(st.st_mode) != e["mode"] or st.st_uid != e["uid"] or st.st_gid != e["gid"]:
+            return ("perms", "")
+        return None
+    if t == "link":
+        if not stat.S_ISLNK(st.st_mode):
+            return ("type", "link")
+        if os.readlink(full) != e.get("link", ""):
+            return ("modified", "link")
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return ("type", "file")
+    perms = stat.S_IMODE(st.st_mode) != e["mode"] or st.st_uid != e["uid"] or st.st_gid != e["gid"]
+    size_ok = "size" not in e or st.st_size == e["size"]
+    time_ok = "time" not in e or int(st.st_mtime) == int(e["time"])
+    if not size_ok:
+        return ("modified", "size")
+    if deep or not time_ok:
+        if "sha256" not in e:
+            return ("perms", "") if perms else None
+        try:
+            h = sha_file(full)
+        except OSError:
+            return ("unreadable", "")
+        if h != e["sha256"]:
+            return ("modified", "sha")
+    if perms:
+        return ("perms", "")
+    return None
+
+
+# ---------------------------------------------------------------- the pacman cache
+
+def cache_dirs(root="/"):
+    """CacheDir from pacman.conf (every one), else pacman's default."""
+    dirs = []
+    try:
+        with open(os.path.join(root, "etc/pacman.conf"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                m = re.match(r"^CacheDir\s*=\s*(.+)$", line)
+                if m:
+                    for d in m.group(1).split():
+                        dirs.append(d)
+    except OSError:
+        pass
+    if not dirs:
+        dirs = ["/var/cache/pacman/pkg/"]
+    return [os.path.join(root, d.lstrip("/")) for d in dirs]
+
+
+def find_cached(pkg, dirs):
+    """The exact package file for this name, version and arch, or None."""
+    for d in dirs:
+        for ext in PKG_EXTS:
+            p = os.path.join(d, "%s-%s-%s%s" % (pkg.name, pkg.version, pkg.arch, ext))
+            if os.path.isfile(p) and not os.path.islink(p):
+                return p
+    return None
+
+
+def extractor():
+    """bsdtar ships with pacman (libarchive); GNU tar reads the same archives."""
+    for name in ("bsdtar", "tar"):
+        p = shutil.which(name, path="/usr/bin:/bin") if os.geteuid() == 0 else shutil.which(name)
+        if p:
+            return name, p
+    return None, None
+
+
+def extract(pkgfile, members, dest, as_user=None):
+    """Extract `members` (paths without the leading /) and .PKGINFO into dest.
+    As root, the archive (which may be Config Guard's kept copy, in your
+    home) is unpacked as you, never as root; root then checks every file it
+    uses against pacman's record, again after copying it into place."""
+    kind, tool = extractor()
+    if not tool:
+        raise HelperError("no-extractor")
+    lst = os.path.join(dest, ".members")
+    with open(lst, "w", encoding="utf-8", errors="surrogateescape") as f:
+        for m in [".PKGINFO"] + members:
+            f.write(m + "\n")
+    out = os.path.join(dest, "root")
+    os.mkdir(out, 0o700)
+    pre = None
+    if as_user:
+        uid, gid = as_user
+        for p in (dest, out, lst):
+            os.chown(p, uid, gid)
+
+        def pre():
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+    if kind == "bsdtar":
+        cmd = [tool, "-x", "-f", pkgfile, "-C", out, "--no-same-owner", "-T", lst]
+    else:
+        cmd = [tool, "-x", "-f", pkgfile, "-C", out, "--no-same-owner", "--no-overwrite-dir", "-T", lst]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=600, preexec_fn=pre, cwd=dest)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise HelperError("extract-failed", str(ex))
+    if p.returncode != 0:
+        raise HelperError("extract-failed", p.stderr.decode("utf-8", "replace")[-300:])
+    return out
+
+
+def pkginfo(out):
+    res = {}
+    try:
+        with open(os.path.join(out, ".PKGINFO"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if " = " in line:
+                    k, v = line.rstrip("\n").split(" = ", 1)
+                    res.setdefault(k, v)
+    except OSError:
+        pass
+    return res
+
+
+def verified_payload(pkg, mtree, paths, dirs, workdir, as_user=None):
+    """Extract `paths` from the exact cached package and check each against
+    pacman's record. Returns (pkgfile, extracted_root). Raises when the
+    package is not cached, is not that version, or any file differs."""
+    pkgfile = find_cached(pkg, dirs)
+    if not pkgfile:
+        raise HelperError("not-cached", pkg.ident())
+    out = extract(pkgfile, [p.lstrip("/") for p in paths], workdir, as_user)
+    info = pkginfo(out)
+    if info.get("pkgname") != pkg.name or info.get("pkgver") != pkg.version:
+        raise HelperError("wrong-package", "%s: %s %s" % (pkg.ident(), info.get("pkgname"), info.get("pkgver")))
+    for p in paths:
+        e = mtree.get(p)
+        got = os.path.join(out, p.lstrip("/"))
+        if e is None:
+            raise HelperError("not-in-package", p)
+        if e["type"] == "link":
+            if not os.path.islink(got) or os.readlink(got) != e.get("link"):
+                raise HelperError("tampered", p)
+        elif e["type"] == "file":
+            if os.path.islink(got) or not os.path.isfile(got):
+                raise HelperError("tampered", p)
+            if "sha256" not in e or sha_file(got) != e["sha256"]:
+                raise HelperError("tampered", p)
+            if "size" in e and os.path.getsize(got) != e["size"]:
+                raise HelperError("tampered", p)
+        else:
+            raise HelperError("not-a-file", p)
+    return pkgfile, out
+
+
+# ---------------------------------------------------------------- root: careful writes
+
+def _open_dir_nofollow(path):
+    """Open an existing directory, refusing a symlink at any step below /."""
+    parts = [x for x in path.split("/") if x]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _ensure_parents(full, mtree, root, fake_root):
+    """Create missing parent folders with the mode pacman's record gives them."""
+    rel = full[len(root.rstrip("/")):] if root != "/" else full
+    parts = [x for x in os.path.dirname(rel).split("/") if x]
+    cur = ""
+    for part in parts:
+        cur += "/" + part
+        real = os.path.join(root, cur.lstrip("/"))
+        if os.path.islink(real):
+            raise HelperError("linked-parent", cur)
+        if not os.path.exists(real):
+            e = mtree.get(cur) or {"mode": 0o755, "uid": 0, "gid": 0}
+            os.mkdir(real, e["mode"])
+            os.chmod(real, e["mode"])
+            if not fake_root:
+                os.chown(real, e["uid"], e["gid"])
+        elif not os.path.isdir(real):
+            raise HelperError("not-a-dir", cur)
+
+
+def _place_file(src, full, e, fake_root):
+    d = os.path.dirname(full)
+    fd, tmp = tempfile.mkstemp(prefix=".configguard-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f, open(src, "rb") as s:
+            shutil.copyfileobj(s, f, 1 << 20)
+            f.flush()
+            os.fsync(f.fileno())
+        if not fake_root:
+            os.chown(tmp, e["uid"], e["gid"])
+        os.chmod(tmp, e["mode"])
+        if "time" in e:
+            os.utime(tmp, (e["time"], e["time"]))
+        if sha_file(tmp) != e["sha256"]:
+            raise HelperError("tampered", full)
+        if os.path.isdir(full) and not os.path.islink(full):
+            raise HelperError("is-a-dir", full)
+        os.replace(tmp, full)
+        tmp = None
+    finally:
+        if tmp and os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _place_link(target, full, fake_root):
+    d = os.path.dirname(full)
+    tmp = os.path.join(d, ".configguard-%s" % os.urandom(6).hex())
+    os.symlink(target, tmp)
+    try:
+        if not fake_root:
+            os.lchown(tmp, 0, 0)
+        if os.path.isdir(full) and not os.path.islink(full):
+            raise HelperError("is-a-dir", full)
+        os.replace(tmp, full)
+        tmp = None
+    finally:
+        if tmp and os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+class Backup(object):
+    """The plan's backup/ folder, written through directory fds so a symlink
+    swapped in by anyone cannot redirect a root write. Holds a file, a link
+    or a whole folder exactly (contents, modes, owners, times), so Undo can
+    put back whatever was there."""
+
+    def __init__(self, plan_dir, uid, gid, fake_root):
+        self.fake_root = fake_root
+        self.uid, self.gid = uid, gid
+        self.dfd = _open_dir_nofollow(plan_dir)
+        try:
+            os.mkdir("backup", 0o700, dir_fd=self.dfd)
+        except FileExistsError:
+            raise HelperError("backup-exists", plan_dir)
+        self.bfd = os.open("backup", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.dfd)
+        if not fake_root:
+            os.fchown(self.bfd, uid, gid)
+        self.n = 0
+
+    def _copy_file(self, src, name, dfd):
+        sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        h = hashlib.sha256()
+        try:
+            while True:
+                b = os.read(sfd, 1 << 20)
+                if not b:
+                    break
+                h.update(b)
+                os.write(dst, b)
+            os.fsync(dst)
+            if not self.fake_root:
+                os.fchown(dst, self.uid, self.gid)
+        finally:
+            os.close(sfd)
+            os.close(dst)
+        return h.hexdigest()
+
+    def save(self, full):
+        """Copy whatever is at `full` in. Returns its record (None if nothing)."""
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
+            return None
+        meta = {"mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid, "mtime": st.st_mtime}
+        if stat.S_ISLNK(st.st_mode):
+            return dict(meta, kind="link", link=os.readlink(full))
+        name = "%d" % self.n
+        self.n += 1
+        if stat.S_ISREG(st.st_mode):
+            return dict(meta, kind="file", backup=name, sha=self._copy_file(full, name, self.bfd))
+        if not stat.S_ISDIR(st.st_mode):
+            raise HelperError("not-a-file", full)
+        # a folder: its entries in order, each file copied flat into backup/<n>/
+        os.mkdir(name, 0o700, dir_fd=self.bfd)
+        tfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.bfd)
+        if not self.fake_root:
+            os.fchown(tfd, self.uid, self.gid)
+        tree = []
+        k = 0
+        try:
+            for dp, dn, fn in os.walk(full, followlinks=False):
+                dn.sort()
+                for n in [""] + sorted(fn) + sorted(d for d in dn if os.path.islink(os.path.join(dp, d))):
+                    p = os.path.join(dp, n) if n else dp
+                    s2 = os.lstat(p)
+                    r = os.path.relpath(p, full)
+                    m2 = {"rel": r, "mode": stat.S_IMODE(s2.st_mode), "uid": s2.st_uid, "gid": s2.st_gid, "mtime": s2.st_mtime}
+                    if stat.S_ISLNK(s2.st_mode):
+                        tree.append(dict(m2, kind="link", link=os.readlink(p)))
+                    elif stat.S_ISDIR(s2.st_mode):
+                        tree.append(dict(m2, kind="dir"))
+                    elif stat.S_ISREG(s2.st_mode):
+                        fname = "%d" % k
+                        k += 1
+                        tree.append(dict(m2, kind="file", backup=fname, sha=self._copy_file(p, fname, tfd)))
+                    else:
+                        raise HelperError("not-a-file", p)
+        finally:
+            os.close(tfd)
+        return dict(meta, kind="dir", backup=name, tree=tree)
+
+    def close(self):
+        os.close(self.bfd)
+        os.close(self.dfd)
+
+
+def remove_any(full):
+    if os.path.isdir(full) and not os.path.islink(full):
+        shutil.rmtree(full)
+    elif os.path.lexists(full):
+        os.unlink(full)
+
+
+def _set_meta(path, m, fake_root, is_link=False):
+    if is_link:
+        if not fake_root:
+            os.lchown(path, m["uid"], m["gid"])
+        return
+    if not fake_root:
+        os.chown(path, m["uid"], m["gid"])
+    os.chmod(path, m["mode"])
+    if m.get("mtime"):
+        os.utime(path, (m["mtime"], m["mtime"]))
+
+
+def _restore_file(src, sha, full, m, fake_root):
+    if sha_file(src) != sha:
+        raise HelperError("backup-damaged", full)
+    d = os.path.dirname(full)
+    fd, tmp = tempfile.mkstemp(prefix=".configguard-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f, open(src, "rb") as s:
+            shutil.copyfileobj(s, f, 1 << 20)
+            f.flush()
+            os.fsync(f.fileno())
+        _set_meta(tmp, m, fake_root)
+        os.replace(tmp, full)
+        tmp = None
+    finally:
+        if tmp and os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def put_saved(rec, full, plan_dir, fake_root):
+    """Put a saved file, link or folder back at `full` (nothing is there)."""
+    base = os.path.join(plan_dir, "backup")
+    if rec["kind"] == "file":
+        _restore_file(os.path.join(base, rec["backup"]), rec["sha"], full, rec, fake_root)
+    elif rec["kind"] == "link":
+        os.symlink(rec["link"], full)
+        _set_meta(full, rec, fake_root, is_link=True)
+    else:
+        dirs = []
+        for t in rec["tree"]:
+            p = full if t["rel"] == "." else os.path.join(full, t["rel"])
+            if t["kind"] == "dir":
+                os.mkdir(p, 0o700)
+                dirs.append((p, t))
+            elif t["kind"] == "link":
+                os.symlink(t["link"], p)
+                _set_meta(p, t, fake_root, is_link=True)
+            else:
+                _restore_file(os.path.join(base, rec["backup"], t["backup"]), t["sha"], p, t, fake_root)
+        for p, t in reversed(dirs):          # deepest first, so a folder's time isn't touched again
+            _set_meta(p, t, fake_root)
+
+
+def check_saved(rec, plan_dir):
+    """Every byte of a backup is what apply saved."""
+    if not rec:
+        return
+    base = os.path.join(plan_dir, "backup")
+    files = [(os.path.join(base, rec["backup"]), rec["sha"])] if rec["kind"] == "file" else \
+        [(os.path.join(base, rec["backup"], t["backup"]), t["sha"]) for t in rec.get("tree") or [] if t["kind"] == "file"]
+    for p, h in files:
+        if os.path.islink(p) or not os.path.isfile(p) or sha_file(p) != h:
+            raise HelperError("backup-damaged", p)
+
+
+def _write_user_json(plan_dir, name, obj, uid, gid, fake_root):
+    dfd = _open_dir_nofollow(plan_dir)
+    try:
+        tmp = ".%s.%s" % (name, os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=1)
+            f.write("\n")
+        if not fake_root:
+            os.chown(tmp, uid, gid, dir_fd=dfd, follow_symlinks=False)
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def _root_record_path(record_dir, pid):
+    return os.path.join(record_dir, pid + ".json")
+
+
+def _save_record(record_dir, pid, rec):
+    os.makedirs(record_dir, 0o700, exist_ok=True)
+    p = _root_record_path(record_dir, pid)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def _load_plan(plan_path, expect_uid, fake_root):
+    st = os.lstat(plan_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise HelperError("bad-plan", "not a regular file")
+    if not fake_root and expect_uid is not None and st.st_uid != expect_uid:
+        raise HelperError("bad-plan", "not owned by the user who ran sudo")
+    fd = os.open(plan_path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, encoding="utf-8") as f:
+        plan = json.load(f)
+    if not isinstance(plan, dict) or plan.get("helper") != HELPER_VERSION or not ID_RE.match(str(plan.get("id", ""))):
+        raise HelperError("bad-plan", "format")
+    if os.path.basename(os.path.dirname(os.path.realpath(plan_path))) != plan["id"]:
+        raise HelperError("bad-plan", "folder")
+    return plan, st.st_uid, st.st_gid
+
+
+def _sys(root, path):
+    return os.path.join(root, path.lstrip("/")) if root != "/" else path
+
+
+def apply(plan_path, root="/", local_dir=None, record_dir=None, fake_root=False, sudo_uid=None, log=print):
+    """Put back every file the plan names, all or nothing."""
+    plan, uid, gid = _load_plan(plan_path, sudo_uid, fake_root)
+    plan_dir = os.path.dirname(os.path.realpath(plan_path))
+    local_dir = local_dir or _sys(root, "/var/lib/pacman/local")
+    record_dir = record_dir or "/var/lib/configguard/system"
+    if os.path.exists(_root_record_path(record_dir, plan["id"])):
+        raise HelperError("already-applied", plan["id"])
+    omarchy_path = plan.get("omarchyPath") or "/usr/share/omarchy"
+    items = plan.get("items") or []
+    if not items:
+        raise HelperError("empty-plan")
+    # 1. read pacman's record ourselves and check every item against it
+    by_pkg = {}
+    mtrees = {}
+    if len(set(i.get("path") for i in items)) != len(items):
+        raise HelperError("bad-plan", "a path twice")
+    for it in items:
+        path = it.get("path", "")
+        if not isinstance(path, str) or not path.startswith("/") or "/../" in path + "/" or "\0" in path:
+            raise HelperError("bad-path", path)
+        if is_protected(path):
+            raise HelperError("protected", path)
+        act = it.get("action")
+        if act == "move-added":
+            if not (path.startswith(omarchy_path.rstrip("/") + "/") and omarchy_path.startswith("/usr/share/")):
+                raise HelperError("bad-path", path)
+            continue
+        if act not in ("restore", "restore-dir", "perms"):
+            raise HelperError("bad-action", str(act))
+        key = (it.get("pkg"), it.get("version"))
+        if key not in mtrees:
+            pkg = find_package(local_dir, key[0], key[1])
+            if not pkg:
+                raise HelperError("not-installed", "%s-%s" % key)
+            mtrees[key] = (pkg, read_mtree(pkg.dir))
+        pkg, mt = mtrees[key]
+        e = mt.get(path)
+        if not e or e["type"] not in ("file", "link", "dir"):
+            raise HelperError("not-in-package", path)
+        if not ((act == "restore-dir" and e["type"] == "dir") or (act == "restore" and e["type"] in ("file", "link"))
+                or (act == "perms" and e["type"] in ("file", "dir"))):
+            raise HelperError("bad-action", path)
+        by_pkg.setdefault(key, []).append(it)
+    # 2. nothing changed since the plan was made
+    for it in items:
+        if not same_state(_sys(root, it["path"]), it.get("before")):
+            raise HelperError("changed", it["path"])
+    # 3. the exact packages, extracted root-only and checked file by file
+    # Config Guard's kept copies of Omarchy's packages first, then pacman's cache
+    dirs = [os.path.join(os.path.dirname(os.path.dirname(plan_dir)), "packages")] + cache_dirs(root)
+    work = tempfile.mkdtemp(prefix="configguard-system-")
+    os.chmod(work, 0o711 if not fake_root else 0o700)
+    try:
+        payload = {}
+        for key, its in by_pkg.items():
+            pkg, mt = mtrees[key]
+            need = [i["path"] for i in its if i["action"] == "restore"]
+            # an added thing is never inside a path the package owns as a file
+
+            if not need:
+                continue
+            w = os.path.join(work, "%d" % len(payload))
+            os.mkdir(w, 0o700)
+            if not fake_root:
+                os.chmod(w, 0o711)
+            _, out = verified_payload(pkg, mt, need, dirs, w, None if fake_root else (uid, gid))
+            payload[key] = out
+            log("verified %s (%d file%s)" % (pkg.ident(), len(need), "" if len(need) == 1 else "s"))
+        # 4. in an order that never trips on itself: things to move out of
+        # the way first, then folders (shallow first), then files and links,
+        # then permissions; each one backed up just before it changes
+        rank = {"move-added": 0, "restore-dir": 1, "restore": 2, "perms": 3}
+        items = sorted(items, key=lambda i: (rank[i["action"]], i["path"].count("/") if i["action"] == "restore-dir" else 0, i["path"]))
+        bk = Backup(plan_dir, uid, gid, fake_root)
+        rec = {"id": plan["id"], "time": time.time(), "status": "applying", "uid": uid, "items": []}
+        done = []
+        try:
+            _save_record(record_dir, plan["id"], rec)
+            for it in items:
+                full = _sys(root, it["path"])
+                entry = {"path": it["path"], "action": it["action"], "before": it["before"]}
+                act = it["action"]
+                e = None if act == "move-added" else mtrees[(it["pkg"], it["version"])][1][it["path"]]
+                if act == "perms" and e["type"] == "dir":
+                    st = os.lstat(full)
+                    entry["saved"] = {"kind": "meta", "mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid}
+                elif act == "restore-dir" and os.path.isdir(full) and not os.path.islink(full):
+                    entry["saved"] = None          # already a folder: nothing to move out
+                else:
+                    entry["saved"] = bk.save(full)
+                rec["items"].append(entry)
+                _save_record(record_dir, plan["id"], rec)
+                if act == "move-added":
+                    remove_any(full)
+                elif act == "perms":
+                    if not fake_root:
+                        os.lchown(full, e["uid"], e["gid"])
+                    os.chmod(full, e["mode"])
+                elif act == "restore-dir":
+                    if not (os.path.isdir(full) and not os.path.islink(full)):
+                        mt = mtrees[(it["pkg"], it["version"])][1]
+                        _ensure_parents(full, mt, root, fake_root)
+                        remove_any(full)
+                        os.mkdir(full, e["mode"])
+                        entry["created"] = True
+                    if not fake_root:
+                        os.chown(full, e["uid"], e["gid"])
+                    os.chmod(full, e["mode"])
+                else:
+                    mt = mtrees[(it["pkg"], it["version"])][1]
+                    _ensure_parents(full, mt, root, fake_root)
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        shutil.rmtree(full)        # a folder where the package has a file (saved above)
+                    if e["type"] == "link":
+                        _place_link(e["link"], full, fake_root)
+                    else:
+                        _place_file(os.path.join(payload[(it["pkg"], it["version"])], it["path"].lstrip("/")), full, e, fake_root)
+                entry["after"] = current_state(full)
+                done.append(entry)
+                log({"move-added": "moved aside", "perms": "fixed permissions of", "restore-dir": "restored folder",
+                     "restore": "restored"}[act] + " " + it["path"])
+        except BaseException:
+            errors = _put_back(done, plan_dir, root, fake_root)
+            if errors:
+                rec["status"] = "rollback-incomplete"
+                rec["errors"] = errors
+                _save_record(record_dir, plan["id"], rec)
+            else:
+                try:
+                    os.unlink(_root_record_path(record_dir, plan["id"]))
+                except OSError:
+                    pass
+            raise
+        finally:
+            bk.close()
+        rec["status"] = "applied"
+        _save_record(record_dir, plan["id"], rec)
+        result = {"ok": True, "id": plan["id"], "action": "apply", "time": time.time(),
+                  "restored": [e["path"] for e in done]}
+        _write_user_json(plan_dir, "result.json", result, uid, gid, fake_root)
+        return result
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _put_back(entries, plan_dir, root, fake_root):
+    """Undo entries in place, newest first: take away what apply put there,
+    then put back what it saved (a file, a link, a whole folder, or just the
+    permissions). Returns the errors, if any."""
+    errors = []
+    for e in reversed(entries):
+        full = _sys(root, e["path"])
+        saved = e.get("saved")
+        try:
+            if saved and saved.get("kind") == "meta":
+                if not fake_root:
+                    os.lchown(full, saved["uid"], saved["gid"])
+                os.chmod(full, saved["mode"])
+                continue
+            if e["action"] == "restore-dir" and not e.get("created"):
+                # the folder was there already: only its permissions changed
+                if saved is None and e.get("dirmeta"):
+                    pass
+                continue
+            if e["action"] == "perms":
+                if saved and saved["kind"] == "file":
+                    _set_meta(full, saved, fake_root)
+                continue
+            if e["action"] != "move-added":
+                if e["action"] == "restore-dir":
+                    if os.path.isdir(full) and not os.listdir(full):
+                        os.rmdir(full)
+                    elif os.path.lexists(full):
+                        raise HelperError("not-empty", e["path"])
+                elif os.path.lexists(full):
+                    remove_any(full)
+            if saved:
+                d = os.path.dirname(full)
+                if not os.path.isdir(d):
+                    os.makedirs(d, 0o755)
+                put_saved(saved, full, plan_dir, fake_root)
+        except (OSError, HelperError) as ex:
+            errors.append("%s: %s" % (e["path"], ex))
+    return errors
+
+
+def undo(plan_path, root="/", record_dir=None, fake_root=False, sudo_uid=None, force=False, log=print):
+    plan, uid, gid = _load_plan(plan_path, sudo_uid, fake_root)
+    plan_dir = os.path.dirname(os.path.realpath(plan_path))
+    record_dir = record_dir or "/var/lib/configguard/system"
+    rp = _root_record_path(record_dir, plan["id"])
+    try:
+        with open(rp, encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        raise HelperError("no-record", plan["id"])
+    if rec.get("status") != "applied":
+        raise HelperError("already-undone" if rec.get("status") == "undone" else "not-applied", plan["id"])
+    for e in rec["items"]:
+        check_saved(e.get("saved") if (e.get("saved") or {}).get("kind") != "meta" else None, plan_dir)
+        if not force and current_state(_sys(root, e["path"])) != e.get("after"):
+            raise HelperError("changed", e["path"])
+    errors = _put_back(rec["items"], plan_dir, root, fake_root)
+    if errors:
+        raise HelperError("undo-incomplete", "; ".join(errors)[:400])
+    for e in rec["items"]:
+        log("put back %s" % e["path"])
+    rec["status"] = "undone"
+    rec["undoneAt"] = time.time()
+    _save_record(record_dir, plan["id"], rec)
+    result = {"ok": True, "id": plan["id"], "action": "undo", "time": time.time(),
+              "restored": [e["path"] for e in rec["items"]]}
+    _write_user_json(plan_dir, "result.json", result, uid, gid, fake_root)
+    return result
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in ("apply", "undo"):
+        print("usage: system-helper apply|undo <plan.json> [--force]", file=sys.stderr)
+        return 2
+    cmd, plan_path = argv[0], argv[1]
+    opts = argv[2:]
+    root_mode = os.geteuid() == 0
+    kw = {}
+    if root_mode:
+        # as root: fixed system paths only; no option or variable moves them
+        if any(o.startswith("--sysroot") or o.startswith("--record-dir") or o.startswith("--local") for o in opts):
+            print("system-helper: test options are refused as root", file=sys.stderr)
+            return 2
+        sudo_uid = os.environ.get("SUDO_UID")
+        kw["sudo_uid"] = int(sudo_uid) if sudo_uid and sudo_uid.isdigit() else None
+        if kw["sudo_uid"] is None:
+            print("system-helper: run it through sudo from your own account", file=sys.stderr)
+            return 2
+    else:
+        # tests: a fake system under --sysroot, nothing owned by root
+        def opt(name):
+            for o in opts:
+                if o.startswith(name + "="):
+                    return o.split("=", 1)[1]
+            return None
+        sysroot = opt("--sysroot")
+        if not sysroot:
+            print("system-helper: needs root (sudo)", file=sys.stderr)
+            return 2
+        kw.update(root=sysroot, record_dir=opt("--record-dir") or os.path.join(sysroot, "var/lib/configguard/system"),
+                  fake_root=True)
+        if cmd == "apply":
+            kw["local_dir"] = os.path.join(sysroot, "var/lib/pacman/local")
+    try:
+        if cmd == "apply":
+            res = apply(plan_path, **kw)
+        else:
+            res = undo(plan_path, force="--force" in opts, **kw)
+        print("CONFIGGUARD-RESULT " + json.dumps(res))
+        return 0
+    except HelperError as ex:
+        print("CONFIGGUARD-RESULT " + json.dumps({"ok": False, "error": ex.code, "detail": str(ex.detail)[:300]}))
+        return 3
+    except (OSError, ValueError) as ex:
+        print("CONFIGGUARD-RESULT " + json.dumps({"ok": False, "error": "failed", "detail": str(ex)[:300]}))
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

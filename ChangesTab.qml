@@ -12,12 +12,13 @@ Item {
   property var ui: null
   property string fontFamily: Style.font.family
   property color fg: Commons.Color.foreground
-  property string mode: "list"        // list | file | confirm
+  property string mode: "list"        // list | file | confirm | clean
 
   readonly property var s: service
   readonly property color dim: Qt.darker(fg, 1.45)
 
-  implicitHeight: mode === "file" ? detail.implicitHeight : mode === "confirm" ? confirm.implicitHeight : list.implicitHeight
+  implicitHeight: mode === "file" ? detail.implicitHeight : mode === "confirm" ? confirm.implicitHeight
+      : mode === "clean" ? clean.implicitHeight : list.implicitHeight
 
   // ---------------------------------------------------------------- the map
   Column {
@@ -124,6 +125,40 @@ Item {
       text: tab.ui ? tab.ui.tr("action.resetAll") : ""
       onClicked: tab.ui.askReset(["all"], false)
     }
+
+    // Full clean: everything back to a fresh Omarchy, in one step
+    Rectangle {
+      width: parent.width
+      implicitHeight: fullCol.implicitHeight + Style.space(24)
+      radius: Style.cornerRadius
+      color: Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.035)
+      Column {
+        id: fullCol
+        x: Style.space(12)
+        y: Style.space(12)
+        width: parent.width - Style.space(24)
+        spacing: Style.space(8)
+        GuardText {
+          width: parent.width
+          family: tab.fontFamily
+          font.bold: true
+          text: tab.ui ? tab.ui.tr("clean.entry.title") : ""
+        }
+        GuardText {
+          width: parent.width
+          family: tab.fontFamily
+          font.pixelSize: Style.font.caption
+          color: tab.dim
+          text: tab.ui ? tab.ui.tr("clean.entry.text") : ""
+        }
+        GuardButton {
+          fontFamily: tab.fontFamily
+          iconText: "\u{F00E2}"
+          text: tab.ui ? tab.ui.tr("clean.entry.button") : ""
+          onClicked: tab.ui.openClean()
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------- one file
@@ -131,6 +166,17 @@ Item {
     id: detail
     width: parent.width
     visible: tab.mode === "file"
+    service: tab.s
+    ui: tab.ui
+    fontFamily: tab.fontFamily
+    fg: tab.fg
+  }
+
+  // ---------------------------------------------------------------- full clean
+  CleanView {
+    id: clean
+    width: parent.width
+    visible: tab.mode === "clean"
     service: tab.s
     ui: tab.ui
     fontFamily: tab.fontFamily

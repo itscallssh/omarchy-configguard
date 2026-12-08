@@ -928,7 +928,20 @@ def test_no_network():
     src = open(GUARD).read()
     for mod in ("urllib", "http.client", "socket", "ssl", "requests"):
         check("no %s" % mod, ("import " + mod) not in src and ("from " + mod) not in src)
-    check("no sudo", '"sudo"' not in src and "'sudo'" not in src)
+    # sudo only in the two terminal-only system steps (run_helper, system_reinstall),
+    # each behind a TTY check; the root helper never downloads or runs pacman
+    import re as _re
+    funcs = set()
+    for m in _re.finditer(r'"sudo"', src):
+        head = src[:m.start()]
+        funcs.add(head[head.rindex("\ndef "):].split("(")[0].strip()[4:])
+    check("sudo only in the terminal steps", funcs == {"run_helper", "system_reinstall"}, funcs)
+    check("sudo only with a terminal", src.count("if not sys.stdin.isatty():\n            raise Refused(\"needs-terminal\", pid)") == 1
+          and "if not sys.stdin.isatty():\n        raise Refused(\"needs-terminal\")" in src)
+    hsrc = open(os.path.join(HERE, "..", "system-helper")).read()
+    for mod in ("urllib", "http.client", "socket", "ssl"):
+        check("helper: no %s" % mod, ("import " + mod) not in hsrc)
+    check("helper never runs pacman", '"pacman"' not in hsrc and "'pacman'" not in hsrc)
     check("no git pull/fetch/clone", not any(x in src for x in ('"pull"', '"fetch"', '"clone"')))
 
 

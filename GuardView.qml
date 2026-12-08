@@ -97,13 +97,14 @@ Item {
   }
 
   property int tab: 0                     // 0 health, 1 your changes, 2 history
-  property string changesMode: "list"     // list | file | confirm
+  property string changesMode: "list"     // list | file | confirm | clean
   property var confirmSpecs: []           // what the confirm step resets
   property bool confirmMonitors: false
 
   function showTab(i) { tab = i; flick.contentY = 0 }
   function resetView() {
     if (changesMode === "file" && s && s.fileRel) { showTab(1); return }
+    if (changesMode === "clean") { showTab(1); return }
     changesMode = "list"
     showTab(mood === "broken" ? 0 : mood === "stale" || mood === "changed" ? 1 : 0)
   }
@@ -117,7 +118,14 @@ Item {
     changesMode = "file"
     showTab(1)
   }
+  function openClean() {
+    if (!s) return
+    changesMode = "clean"
+    showTab(1)
+    s.cleanPreview()
+  }
   function back() {
+    if (tab === 1 && changesMode === "clean") { changesMode = "list"; flick.contentY = 0; return true }
     if (tab === 1 && changesMode === "confirm") { changesMode = s && s.fileRel ? "file" : "list"; flick.contentY = 0; return true }
     if (tab === 1 && changesMode === "file") { changesMode = "list"; if (s) s.closeFile(); flick.contentY = 0; return true }
     return false

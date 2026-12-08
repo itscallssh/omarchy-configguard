@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.configguard",
   "name": "Config Guard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "itscallssh",
   "license": "MIT",
-  "description": "Get back to Omarchy's defaults without downloading anything and without losing what you want to keep. A map of every config Omarchy ships against your ~/.config, a clear diff per file, and a reset of one file, one app or everything that keeps the changes you tick, always with a restore point and one-click Undo. When Hyprland can't read your config it explains the failing line in plain words and goes back to the last healthy version in one click. It notices when an Omarchy update moved a default you override and can add Omarchy's change to your copy. Works from a text console too (config-guard). Local only: no network, no sudo.",
+  "description": "Get back to Omarchy's defaults without downloading anything and without losing what you want to keep. A map of every config Omarchy ships against your ~/.config, a clear diff per file, and a reset of one file, one app or everything that keeps the changes you tick, always with a restore point and one-click Undo. Full clean takes a cluttered system back to a fresh Omarchy (configs, your extra files, third-party plugins, what Omarchy keeps in ~/.local) without deleting anything, with one Undo; an optional step puts back system files exactly as your installed packages shipped them, offline from the pacman cache, with sudo in a terminal. When Hyprland can't read your config it explains the failing line in plain words and goes back to the last healthy version in one click. It notices when an Omarchy update moved a default you override and can add Omarchy's change to your copy. Works from a text console too (config-guard). No network, unless you choose to reinstall a package that isn't cached.",
   "kinds": [
     "service",
     "bar-widget"
