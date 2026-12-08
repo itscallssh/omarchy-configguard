@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.itscallssh.configguard",
+  "name": "Config Guard",
+  "version": "1.0.0",
+  "author": "itscallssh",
+  "license": "MIT",
+  "description": "Get back to Omarchy's defaults without downloading anything and without losing what you want to keep. A map of every config Omarchy ships against your ~/.config, a clear diff per file, and a reset of one file, one app or everything that keeps the changes you tick, always with a restore point and one-click Undo. When Hyprland can't read your config it explains the failing line in plain words and goes back to the last healthy version in one click. It notices when an Omarchy update moved a default you override and can add Omarchy's change to your copy. Works from a text console too (config-guard). Local only: no network, no sudo.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "keepLoaded": true,
+  "barWidget": {
+    "displayName": "Config Guard",
+    "description": "Sliders that stay calm while your config is healthy, show a red dot when Hyprland or the bar can't read it, and an amber dot when Omarchy changed a default you override. Click for health, your changes and history; right-click to check again.",
+    "category": "System",
+    "aliases": [
+      "config",
+      "reset",
+      "defaults",
+      "hyprland"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "alwaysShow": true,
+      "notify": true
+    },
+    "schema": [
+      {
+        "key": "alwaysShow",
+        "type": "boolean",
+        "label": "Always show",
+        "defaultValue": true,
+        "description": "Off shows it only when your config needs attention."
+      },
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Notify me when the config breaks",
+        "defaultValue": true,
+        "description": "A notification when Hyprland or the bar can't read your config. It opens the panel on the problem."
+      }
+    ]
+  }
+}

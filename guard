@@ -1,0 +1,2736 @@
+#!/usr/bin/env python3
+"""Config Guard helper. Python 3 standard library only.
+
+Compares every user config Omarchy ships with the copy in ~/.config, resets
+files (whole, or keeping chosen changes) the way `omarchy-refresh-config`
+does, keeps restore points so every reset can be undone, keeps the last
+healthy versions of the Hyprland config, explains Hyprland config errors in
+plain words, and notices when an Omarchy update moved a default you override.
+
+Everything is local. Nothing here opens a network connection: the defaults
+come from $OMARCHY_PATH/config (falling back to /etc/skel/.config), older
+defaults from Config Guard's own snapshots, a git checkout of $OMARCHY_PATH,
+or Omarchy packages already in the pacman cache.
+
+The shell service runs the JSON commands; a person at a text console runs
+`config-guard` (no arguments = doctor).
+"""
+
+import difflib
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "1.0.0"
+PLUGIN_ID = "io.github.itscallssh.configguard"
+VIEWS = ("health", "changes", "history")
+HOME = os.path.expanduser("~")
+# Hyprland's bootstrap (default/hypr/bootstrap.lua) and omarchy-refresh-config
+# both use $HOME/.config literally, so Config Guard does too.
+CONFIG = os.path.join(HOME, ".config")
+OMARCHY_PATH = (os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy").rstrip("/") or "/usr/share/omarchy"
+SKEL = os.environ.get("CONFIGGUARD_SKEL") or "/etc/skel"
+PKG_CACHE = os.environ.get("CONFIGGUARD_PKG_CACHE") or "/var/cache/pacman/pkg"
+PACMAN_LOCAL = os.environ.get("CONFIGGUARD_PACMAN_LOCAL") or "/var/lib/pacman/local"
+XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+STATE = os.path.join(XDG_STATE, "configguard")
+
+HEALTHY_KEEP = 20          # healthy versions kept per file
+RESTORE_KEEP = 30          # restore points kept
+MAX_FILE = 512 * 1024      # larger files are listed but never diffed or merged
+MAX_DIFF_LINES = 400       # lines of diff sent to the panel per file
+
+# ---------------------------------------------------------------- catalog
+
+# Friendly groups, by the first part of the path under ~/.config.
+APPS = [
+    ("hyprland", ["hypr/hyprland.lua", "hypr/bindings.lua", "hypr/input.lua", "hypr/looknfeel.lua",
+                  "hypr/monitors.lua", "hypr/autostart.lua", "hypr/.luarc.json"]),
+    ("nightlight", ["hypr/hyprsunset.conf"]),
+    ("screenshare", ["hypr/xdph.conf", "xdg-desktop-portal/", "hyprland-preview-share-picker/"]),
+    ("shell", ["omarchy/shell.json", "omarchy/extensions/"]),
+    ("omarchy", ["omarchy/"]),
+    ("terminal", ["alacritty/", "ghostty/", "kitty/", "foot/"]),
+    ("tmux", ["tmux/"]),
+    ("prompt", ["starship.toml"]),
+    ("git", ["git/", "lazygit/"]),
+    ("input", ["fcitx5/", "autostart/org.fcitx.Fcitx5.desktop"]),
+    ("browser", ["chromium-flags.conf", "chrome-flags.conf", "chromium/"]),
+    ("btop", ["btop/"]),
+    ("audio", ["wireplumber/"]),
+    ("apps", ["hyprland-mimeapps.list", "autostart/", "cliamp/", "herdr/", "obsidian/", "opencode/", "qtengine/"]),
+]
+APP_ORDER = [a for a, _ in APPS]
+
+# Files that are not plain "your edits vs the default".
+POLICY = {
+    # Monitor layout: a wrong reset can leave a screen dark. Never part of an
+    # app or "everything" reset; a reset of this file alone asks again.
+    "hypr/monitors.lua": {"guarded": "monitors"},
+    # Chromium rewrites its own Preferences all the time; the shipped copy only
+    # seeds a first run. Never counted as drift, never reset.
+    "chromium/Default/Preferences": {"skip": "app-owned"},
+    # The shell rewrites shell.json whenever you move a bar widget. The bar
+    # layout and enabled plugins are kept unless you untick them.
+    "omarchy/shell.json": {"format": "json", "keep": ["plugins", "bar.layout"]},
+    "qtengine/config.json": {"format": "json", "note": "theme"},
+    "opencode/opencode.json": {"format": "json"},
+    "opencode/cli.json": {"format": "json"},
+    "hypr/.luarc.json": {"format": "json"},
+    "git/config": {"format": "ini"},
+}
+# Lines Omarchy's own settings write (omarchy-font-set, omarchy-display-text-size,
+# omarchy-chromium-add-feature). Kept by default when resetting the file.
+SETTING_LINES = {
+    "alacritty/alacritty.toml": [r"^\s*family\s*=", r"^\s*size\s*="],
+    "kitty/kitty.conf": [r"^\s*font_family\s", r"^\s*font_size\s"],
+    "ghostty/config": [r"^\s*font-family\s*=", r"^\s*font-size\s*="],
+    "foot/foot.ini": [r"^\s*font\s*="],
+    "chromium-flags.conf": [r"--enable-features="],
+    "chrome-flags.conf": [r"--enable-features="],
+}
+# git config sections that hold who you are or how you sign in: always kept.
+PERSONAL_SECTIONS = re.compile(r"^\[\s*(user|credential|url|include|includeif|gpg|sendemail|github|gitlab|safe|http)\b", re.I)
+SECRET_RE = re.compile(
+    r"(?i)(token|secret|passw(or)?d|api[_-]?key|apikey|authorization|bearer|private[_-]?key|client[_-]?secret|access[_-]?key)"
+    r"\"?\s*[:=]")
+# Omarchy reloads these after its own refresh scripts (omarchy-refresh-tmux,
+# omarchy-refresh-hyprsunset); Config Guard does the same after a reset.
+AFTER_RESET = {"tmux/tmux.conf": ["omarchy-restart-tmux"], "hypr/hyprsunset.conf": ["omarchy-restart-hyprsunset"]}
+# Directories where a file Omarchy doesn't ship is worth listing as yours.
+EXTRA_DIRS = ["hypr", "alacritty", "ghostty", "kitty", "foot", "btop", "tmux", "git", "fcitx5/conf",
+              "wireplumber/wireplumber.conf.d", "xdg-desktop-portal", "lazygit", "herdr", "cliamp"]
+BACKUP_RE = re.compile(r"\.(bak(\.\d+)?|omarchy-upgrade-to-quattro\.[^/]*\.bak|orig|rej|swp)$|~$")
+
+
+def app_of(rel):
+    for app, prefixes in APPS:
+        for p in prefixes:
+            if rel == p or (p.endswith("/") and rel.startswith(p)):
+                return app
+    return "apps"
+
+
+def fmt_of(rel):
+    pol = POLICY.get(rel, {})
+    if pol.get("format"):
+        return pol["format"]
+    if rel.endswith(".lua"):
+        return "lua"
+    if rel.endswith(".json"):
+        return "json"
+    return "lines"
+
+
+# ---------------------------------------------------------------- small utils
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bytes(path, limit=MAX_FILE * 4):
+    with open(path, "rb") as f:
+        return f.read(limit)
+
+
+def text_of(data):
+    return data.decode("utf-8", errors="replace")
+
+
+def is_binary(data):
+    return b"\0" in data[:8192]
+
+
+def now():
+    return time.time()
+
+
+def which(cmd):
+    return shutil.which(cmd)
+
+
+def run(cmd, timeout=10, env=None, input_text=None):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, input=input_text)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", ""
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except OSError as e:
+        return 126, "", str(e)
+
+
+def valid_rel(rel):
+    """The same refusals as omarchy-refresh-config, plus control characters."""
+    if not isinstance(rel, str) or not rel or len(rel) > 300:
+        return False
+    if rel.startswith("/") or rel == ".." or rel.startswith("../") or "/../" in rel or rel.endswith("/..") or "\0" in rel:
+        return False
+    if any(ord(c) < 32 for c in rel) or "//" in rel or rel.startswith("./") or "/./" in rel:
+        return False
+    return True
+
+
+def ensure_dir(path, mode=0o700):
+    os.makedirs(path, mode=mode, exist_ok=True)
+
+
+class Refused(Exception):
+    def __init__(self, code, detail=""):
+        Exception.__init__(self, code)
+        self.code = code
+        self.detail = detail
+
+
+def user_path(rel):
+    """~/.config/<rel>, refusing anything that would leave ~/.config: an
+    invalid path, or a symlink anywhere below ~/.config on the way to it
+    (a symlink is a link you made, or a theme's; it is never written through)."""
+    if not valid_rel(rel):
+        raise Refused("invalid-path", rel)
+    base = os.path.realpath(CONFIG)
+    cur = base
+    parts = rel.split("/")
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise Refused("linked", rel)
+        if i < len(parts) - 1 and os.path.exists(cur) and not os.path.isdir(cur):
+            raise Refused("not-a-dir", rel)
+    full = os.path.join(base, *parts)
+    if os.path.commonpath([os.path.realpath(os.path.dirname(full)) if os.path.exists(os.path.dirname(full)) else base, base]) != base:
+        raise Refused("outside", rel)
+    return full
+
+
+def link_state(rel):
+    """None, or 'linked' when the user's copy (or a folder above it) is a symlink."""
+    try:
+        user_path(rel)
+        return None
+    except Refused as e:
+        return e.code
+
+
+def atomic_write(path, data, mode=None, expect=None):
+    """Write via a temp file in the same folder and rename over. `expect` is
+    the sha256 the file must still have (or "missing"); anything else means
+    it changed under us and nothing is written."""
+    d = os.path.dirname(path)
+    ensure_dir(d, 0o755)
+    if expect is not None:
+        cur = file_sha(path)
+        if cur != expect:
+            raise Refused("changed", path)
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+        except OSError:
+            mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".configguard-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        # last look before the rename: still what we previewed?
+        if expect is not None and file_sha(path) != expect:
+            raise Refused("changed", path)
+        if os.path.islink(path):
+            raise Refused("linked", path)
+        os.replace(tmp, path)
+        tmp = None
+        try:
+            dfd = os.open(d, os.O_RDONLY)
+            os.fsync(dfd)
+            os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def file_sha(path):
+    if os.path.islink(path):
+        return "link"
+    if not os.path.exists(path):
+        return "missing"
+    try:
+        return sha(read_bytes(path))
+    except OSError:
+        return "unreadable"
+
+
+class Lock:
+    """One Config Guard writer at a time (the panel and a terminal)."""
+
+    def __enter__(self):
+        ensure_dir(STATE)
+        self.f = open(os.path.join(STATE, ".lock"), "w")
+        deadline = now() + 10
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if now() > deadline:
+                    raise Refused("busy")
+                time.sleep(0.1)
+
+    def __exit__(self, *a):
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    ensure_dir(os.path.dirname(path))
+    atomic_write(path, (json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"), mode=0o600)
+
+
+# ---------------------------------------------------------------- shipped defaults
+
+def source_root():
+    """Where the shipped user configs are: $OMARCHY_PATH/config (what
+    omarchy-refresh-config copies from), else /etc/skel/.config (what
+    omarchy-reinstall-configs copies from). Both are local."""
+    a = os.path.join(OMARCHY_PATH, "config")
+    if os.path.isdir(a):
+        return a, "omarchy"
+    b = os.path.join(SKEL, ".config")
+    if os.path.isdir(b):
+        return b, "skel"
+    return None, None
+
+
+def shipped():
+    root, kind = source_root()
+    rels = []
+    if not root:
+        return root, kind, rels
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            if name.endswith(".sample") or not valid_rel(rel):
+                continue
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rels.append(rel)
+    return root, kind, rels
+
+
+def default_bytes(rel):
+    root, _ = source_root()
+    if not root or not valid_rel(rel):
+        return None
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p) or os.path.islink(p):
+        return None
+    return read_bytes(p)
+
+
+def omarchy_version():
+    """The installed package version (pacman's local db, read directly), the
+    way omarchy-version reports it; a dev checkout reports dev (<hash>)."""
+    if OMARCHY_PATH != "/usr/share/omarchy" and os.path.isdir(os.path.join(OMARCHY_PATH, ".git")):
+        code, so, _ = run(["git", "-C", OMARCHY_PATH, "rev-parse", "--short", "HEAD"], timeout=5)
+        return "dev (%s)" % so.strip() if code == 0 and so.strip() else "dev"
+    for pkg in ("omarchy-dev", "omarchy"):
+        for d in sorted(glob.glob(os.path.join(PACMAN_LOCAL, pkg + "-[0-9]*"))):
+            desc = os.path.join(d, "desc")
+            try:
+                lines = open(desc, encoding="utf-8", errors="replace").read().split("\n")
+            except OSError:
+                continue
+            name = ver = None
+            for i, l in enumerate(lines):
+                if l == "%NAME%" and i + 1 < len(lines):
+                    name = lines[i + 1]
+                if l == "%VERSION%" and i + 1 < len(lines):
+                    ver = lines[i + 1]
+            if name == pkg and ver:
+                return ver
+    v = os.path.join(OMARCHY_PATH, "version")
+    try:
+        return open(v).read().strip()[:40] or "unknown"
+    except OSError:
+        return "unknown"
+
+
+# Old defaults, content-addressed: defaults/blobs/<sha>, defaults/index.json
+# {version: {rel: sha}}. Recorded on every scan for the version installed, so
+# after an update the previous version's defaults are still here.
+
+def blob_path(h):
+    return os.path.join(STATE, "blobs", h[:2], h)
+
+
+def put_blob(data):
+    h = sha(data)
+    p = blob_path(h)
+    if not os.path.exists(p):
+        atomic_write(p, data, mode=0o600)
+    return h
+
+
+def get_blob(h):
+    try:
+        return read_bytes(blob_path(h))
+    except OSError:
+        return None
+
+
+def record_defaults(version, rels):
+    idx_path = os.path.join(STATE, "defaults", "index.json")
+    idx = load_json(idx_path, {})
+    if not isinstance(idx, dict):
+        idx = {}
+    entry = idx.get(version) or {}
+    changed = False
+    for rel in rels:
+        data = default_bytes(rel)
+        if data is None or len(data) > MAX_FILE:
+            continue
+        h = sha(data)
+        if entry.get(rel) != h:
+            put_blob(data)
+            entry[rel] = h
+            changed = True
+    if changed or version not in idx:
+        entry["_seen"] = entry.get("_seen") or now()
+        idx[version] = entry
+        save_json(idx_path, idx)
+    return idx
+
+
+def known_old_hashes():
+    """Omarchy's own list of earlier shipped defaults: the
+    known_config_default_hashes table in bin/omarchy-upgrade-to-quattro
+    (action<TAB>relative path<TAB>sha256). A copy matching one is an old
+    default you never edited."""
+    p = os.path.join(OMARCHY_PATH, "bin", "omarchy-upgrade-to-quattro")
+    res = {}
+    try:
+        txt = open(p, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return res
+    m = re.search(r"<<'DEFAULT_HASHES'\n(.*?)\nDEFAULT_HASHES", txt, re.S)
+    if not m:
+        return res
+    for line in m.group(1).split("\n"):
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] == "refresh" and re.fullmatch(r"[0-9a-f]{64}", parts[2]) and valid_rel(parts[1]):
+            res.setdefault(parts[1], set()).add(parts[2])
+    return res
+
+
+def old_defaults(rel, idx=None, deep=False):
+    """Earlier versions of a shipped default, newest first, as
+    [(label, bytes)]: Config Guard's own snapshots, then (deep) git history of
+    a checkout at $OMARCHY_PATH and Omarchy packages in the pacman cache."""
+    found = []
+    seen = set()
+    cur = default_bytes(rel)
+    cur_h = sha(cur) if cur is not None else None
+    if idx is None:
+        idx = load_json(os.path.join(STATE, "defaults", "index.json"), {})
+    versions = sorted(((v.get("_seen") or 0, k) for k, v in idx.items() if isinstance(v, dict)), reverse=True)
+    for _, ver in versions:
+        h = idx[ver].get(rel)
+        if h and h != cur_h and h not in seen:
+            data = get_blob(h)
+            if data is not None:
+                seen.add(h)
+                found.append((ver, data))
+    if deep:
+        found += git_history(rel, seen | ({cur_h} if cur_h else set()))
+        found += cache_history(rel, seen | ({cur_h} if cur_h else set()))
+    return found
+
+
+def git_history(rel, seen):
+    """A dev checkout (omarchy-dev-link) is a git repo: its history has every
+    earlier default, offline."""
+    if not os.path.isdir(os.path.join(OMARCHY_PATH, ".git")) or not which("git"):
+        return []
+    code, so, _ = run(["git", "-C", OMARCHY_PATH, "log", "-n", "12", "--format=%H %cs", "--", "config/" + rel], timeout=10)
+    res = []
+    if code != 0:
+        return res
+    for line in so.split("\n"):
+        bits = line.split()
+        if len(bits) != 2 or not re.fullmatch(r"[0-9a-f]{40}", bits[0]):
+            continue
+        c2, data, _ = run(["git", "-C", OMARCHY_PATH, "show", bits[0] + ":config/" + rel], timeout=10)
+        if c2 != 0:
+            continue
+        b = data.encode("utf-8")
+        h = sha(b)
+        if h in seen:
+            continue
+        seen.add(h)
+        res.append(("git " + bits[0][:7] + " " + bits[1], b))
+    return res
+
+
+PKG_RE = re.compile(r"^(omarchy|omarchy-dev)-((?:\d+:)?[0-9A-Za-z._+~]+-[0-9.]+)-(any|x86_64|aarch64)\.pkg\.tar\.(zst|xz|gz)$")
+
+
+def cache_history(rel, seen):
+    """Omarchy packages already in the pacman cache, read with bsdtar
+    (libarchive, which pacman itself depends on). Never downloads."""
+    if not which("bsdtar") or not os.path.isdir(PKG_CACHE):
+        return []
+    pkgs = []
+    for name in os.listdir(PKG_CACHE):
+        m = PKG_RE.match(name)
+        full = os.path.join(PKG_CACHE, name)
+        if m and os.path.isfile(full) and not os.path.islink(full):
+            pkgs.append((os.path.getmtime(full), m.group(2), full))
+    pkgs.sort(reverse=True)
+    res = []
+    for _, ver, full in pkgs[:6]:
+        for inner in ("usr/share/omarchy/config/" + rel, "etc/skel/.config/" + rel):
+            try:
+                p = subprocess.run(["bsdtar", "-xOf", full, inner], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if p.returncode == 0 and p.stdout:
+                h = sha(p.stdout)
+                if h not in seen:
+                    seen.add(h)
+                    res.append((ver, p.stdout))
+                break
+    return res
+
+
+# ---------------------------------------------------------------- units: the pieces a diff is made of
+
+def lua_units(text):
+    """Split Lua source into top-level units: each statement (however many
+    lines it spans), each comment line and each blank line. Returns
+    (units, ok) where a unit is (first_line, last_line) 0-based inclusive and
+    ok is False when the file doesn't balance (then every line is a unit)."""
+    lines = text.split("\n")
+    units = []
+    depth = 0           # function/if/do/repeat ... end/until
+    brackets = 0
+    i = 0
+    n = len(text)
+    line = 0
+    start = None        # first line of the statement being read
+    long_close = None   # inside a long string or comment: its closing ]==]
+    in_str = None
+    last_tok = ""
+    OPEN = {"function", "if", "do", "repeat"}
+    CLOSE = {"end", "until"}
+    CONT = {"and", "or", "not", "..", "=", ",", "+", "-", "*", "/", "%", "^", "<", ">", "==", "~=", "<=", ">=", "(", "{", "[", "local", "return", "then", "else", "elseif", "in"}
+
+    def flush(upto):
+        nonlocal start
+        if start is not None:
+            units.append((start, upto))
+            start = None
+
+    line_has_code = False
+    while i < n:
+        c = text[i]
+        if long_close:
+            j = text.find(long_close, i)
+            if j < 0:
+                return [(k, k) for k in range(len(lines))], False
+            line += text.count("\n", i, j)
+            i = j + len(long_close)
+            long_close = None
+            continue
+        if in_str:
+            if c == "\\":
+                if i + 1 < n and text[i + 1] == "\n":
+                    line += 1
+                i += 2
+                continue
+            if c == "\n":
+                return [(k, k) for k in range(len(lines))], False
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c == "\n":
+            if start is not None and depth == 0 and brackets == 0 and last_tok not in CONT:
+                # a following line that continues the expression keeps the statement open
+                k = i + 1
+                while k < n and text[k] in " \t":
+                    k += 1
+                nxt = text[k:k + 3]
+                if not (nxt.startswith("..") or nxt.startswith("and") and not text[k + 3:k + 4].isalnum()
+                        or nxt.startswith("or") and not text[k + 2:k + 3].isalnum() or nxt[:1] in (".", ":", "(", "{", "[") and not nxt.startswith("--")):
+                    flush(line)
+            if start is None and not line_has_code:
+                units.append((line, line))   # blank or comment-only line
+            line += 1
+            line_has_code = False
+            i += 1
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        if text.startswith("--", i):
+            m = re.match(r"--\[(=*)\[", text[i:i + 64])
+            if m:
+                long_close = "]" + m.group(1) + "]"
+                if start is None and not line_has_code:
+                    pass
+                i += len(m.group(0))
+                continue
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        m = re.match(r"\[(=*)\[", text[i:i + 64])
+        if m:
+            if start is None:
+                start = line
+            line_has_code = True
+            long_close = "]" + m.group(1) + "]"
+            i += len(m.group(0))
+            last_tok = "str"
+            continue
+        if start is None:
+            start = line
+        line_has_code = True
+        if c in "\"'":
+            in_str = c
+            i += 1
+            last_tok = "str"
+            continue
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:i + 128])
+        if m:
+            w = m.group(0)
+            if w in OPEN:
+                depth += 1
+            elif w in CLOSE:
+                depth -= 1
+                if depth < 0:
+                    return [(k, k) for k in range(len(lines))], False
+            last_tok = w
+            i += len(w)
+            continue
+        m = re.match(r"\.\.\.|\.\.|==|~=|<=|>=|::|[-+*/%^#<>=(){}\[\];:,.]", text[i:i + 3])
+        if m:
+            t = m.group(0)
+            if t in "({[":
+                brackets += 1
+            elif t in ")}]":
+                brackets -= 1
+                if brackets < 0:
+                    return [(k, k) for k in range(len(lines))], False
+            last_tok = t
+            i += len(t)
+            continue
+        m = re.match(r"0[xX][0-9a-fA-F.]+|[0-9][0-9.eE+-]*", text[i:i + 64])
+        if m:
+            last_tok = "num"
+            i += len(m.group(0))
+            continue
+        last_tok = c
+        i += 1
+    if long_close or in_str or depth != 0 or brackets != 0:
+        return [(k, k) for k in range(len(lines))], False
+    if start is not None:
+        flush(line)
+    elif line_has_code:
+        pass
+    # a trailing newline leaves an empty last "line"; drop a unit past the end
+    units = [u for u in units if u[0] < len(lines)]
+    # every line must be covered exactly once
+    covered = [False] * len(lines)
+    for a, b in units:
+        for k in range(a, b + 1):
+            if k < len(lines):
+                covered[k] = True
+    for k, cov in enumerate(covered):
+        if not cov and not (k == len(lines) - 1 and lines[k] == ""):
+            units.append((k, k))
+    units.sort()
+    return units, True
+
+
+def ini_units(text):
+    """git config style: each [section] with its body is one unit; lines
+    before the first section are one unit each."""
+    lines = text.split("\n")
+    units = []
+    start = None
+    for k, l in enumerate(lines):
+        if re.match(r"^\s*\[", l):
+            if start is not None:
+                units.append((start, k - 1))
+            start = k
+        elif start is None:
+            units.append((k, k))
+    if start is not None:
+        units.append((start, len(lines) - 1))
+    return units
+
+
+def line_units(text):
+    return [(k, k) for k in range(len(text.split("\n")))]
+
+
+def units_for(fmt, text):
+    if fmt == "lua":
+        u, ok = lua_units(text)
+        return u, ok
+    if fmt == "ini":
+        return ini_units(text), True
+    return line_units(text), True
+
+
+def body(text):
+    """The text without its final newline, so the last line isn't followed by
+    an empty one when split."""
+    return text[:-1] if text.endswith("\n") else text
+
+
+def strip_trailing(lines):
+    # the empty string after a final newline is not a line of its own
+    return lines[:-1] if lines and lines[-1] == "" else lines
+
+
+# ---------------------------------------------------------------- the diff, as changes you can keep or reset
+
+def mask_secret(line):
+    m = SECRET_RE.search(line)
+    if not m:
+        return line
+    return line[:m.end()] + " \u2022\u2022\u2022\u2022\u2022\u2022"
+
+
+def unit_texts(lines, units):
+    return ["\n".join(lines[a:b + 1]) for a, b in units]
+
+
+def is_code(unit_text, fmt):
+    for l in unit_text.split("\n"):
+        t = l.strip()
+        if t and not (fmt == "lua" and t.startswith("--")) and not (fmt != "lua" and t.startswith(("#", ";"))):
+            return True
+    return False
+
+
+def atoms(rel, dflt, mine):
+    """The diff between the default and your copy as a list of independent
+    changes (tag, i1, i2, j1, j2) over units, plus the unit texts. In a Lua
+    file each added or removed statement is its own change (with the comment
+    lines just above it); in a git config each section; elsewhere each hunk."""
+    fmt = fmt_of(rel)
+    a_text, b_text = body(text_of(dflt)), body(text_of(mine))
+    a_units, a_ok = units_for(fmt, a_text)
+    b_units, b_ok = units_for(fmt, b_text)
+    grouping = a_ok and b_ok
+    if not grouping:
+        a_units, b_units = line_units(a_text), line_units(b_text)
+    a_seq = unit_texts(a_text.split("\n"), a_units)
+    b_seq = unit_texts(b_text.split("\n"), b_units)
+    sm = difflib.SequenceMatcher(None, a_seq, b_seq, autojunk=False)
+    res = []
+    split = grouping and fmt in ("lua", "ini")
+
+    def pieces(seq, lo, hi):
+        # [lo, hi) split so each piece holds one code unit and the comment
+        # or blank units before it; trailing ones join the last piece
+        out_, start = [], lo
+        for k in range(lo, hi):
+            if is_code(seq[k], fmt):
+                out_.append([start, k + 1])
+                start = k + 1
+        if not out_:
+            return [[lo, hi]]
+        out_[-1][1] = hi
+        return out_
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if fmt == "lines" and grouping:
+            for piece in line_pieces(rel, tag, a_seq, b_seq, i1, i2, j1, j2):
+                res.append(piece)
+            continue
+        if split and tag == "insert":
+            for b1, b2 in pieces(b_seq, j1, j2):
+                res.append(("insert", i1, i1, b1, b2))
+        elif split and tag == "delete":
+            for a1, a2 in pieces(a_seq, i1, i2):
+                res.append(("delete", a1, a2, j1, j1))
+        elif split and tag == "replace" and (i2 - i1) == (j2 - j1):
+            for k in range(i2 - i1):
+                res.append(("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1))
+        else:
+            res.append((tag, i1, i2, j1, j2))
+    return a_seq, b_seq, b_units, res, grouping
+
+
+def line_pieces(rel, tag, a_seq, b_seq, i1, i2, j1, j2):
+    """A hunk of a plain config file, split where it can be undone in parts:
+    at blank lines between paragraphs, and around each line an Omarchy
+    setting wrote (font, size, browser features) so those keep separately."""
+    pats = [re.compile(p) for p in SETTING_LINES.get(rel, [])]
+
+    def is_setting(t):
+        return any(p.search(t) for p in pats)
+
+    def split_side(seq, lo, hi):
+        out_, start = [], lo
+        for k in range(lo, hi):
+            if is_setting(seq[k]):
+                if start < k:
+                    out_.append([start, k])
+                out_.append([k, k + 1])
+                start = k + 1
+            elif not seq[k].strip() and k + 1 < hi and seq[k + 1].strip() and start < k + 1:
+                out_.append([start, k + 1])
+                start = k + 1
+        if start < hi:
+            out_.append([start, hi])
+        return out_ or [[lo, hi]]
+
+    if tag == "insert":
+        return [("insert", i1, i1, b1, b2) for b1, b2 in split_side(b_seq, j1, j2)]
+    if tag == "delete":
+        return [("delete", a1, a2, j1, j1) for a1, a2 in split_side(a_seq, i1, i2)]
+    if (i2 - i1) == (j2 - j1) and pats:
+        return [("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1) for k in range(i2 - i1)]
+    return [(tag, i1, i2, j1, j2)]
+
+
+def changes_text(rel, dflt, mine):
+    """Changes between the default and your copy. Each says what it is and
+    whether a reset keeps it by default."""
+    fmt = fmt_of(rel)
+    a_seq, b_seq, b_units, ats, grouping = atoms(rel, dflt, mine)
+    changes = []
+    setting_res = [re.compile(p) for p in SETTING_LINES.get(rel, [])]
+    n_lines = len(body(text_of(mine)).split("\n"))
+    for tag, i1, i2, j1, j2 in ats:
+        old = "\n".join(a_seq[i1:i2]).split("\n") if i2 > i1 else []
+        new = "\n".join(b_seq[j1:j2]).split("\n") if j2 > j1 else []
+        kind = "change" if any(l.strip() for l in old + new) else "blank"
+        ch = {"id": len(changes), "op": tag, "line": (b_units[j1][0] + 1) if j1 < len(b_units) else n_lines,
+              "old": [mask_secret(l) for l in old], "new": [mask_secret(l) for l in new],
+              "keep": False, "locked": False, "why": "", "kind": kind}
+        if any(SECRET_RE.search(l) for l in new + old):
+            ch.update(keep=True, locked=True, why="secret")
+        elif fmt == "ini" and any(PERSONAL_SECTIONS.match(l) for l in new):
+            ch.update(keep=True, locked=True, why="personal")
+        elif setting_res and any(r.search(l) for r in setting_res for l in new):
+            ch.update(keep=True, why="setting")
+        ch["summary"] = summarize(fmt, old, new)
+        changes.append(ch)
+    return changes, grouping
+
+
+def summarize(fmt, old, new):
+    def first_code(ls):
+        for l in ls:
+            s = l.strip()
+            if s and not s.startswith("--") and not s.startswith("#"):
+                return s
+        for l in ls:
+            if l.strip():
+                return l.strip()
+        return ""
+    head = first_code(new) or first_code(old)
+    return mask_secret(head)[:140]
+
+
+def apply_keep(rel, dflt, mine, keep_ids):
+    """Your copy with every change reset to the default except the kept ones
+    (and the locked ones: secrets, identity). Same changes as changes_text."""
+    if fmt_of(rel) == "json":
+        return json_merge(rel, dflt, mine, keep_ids)
+    changes, _ = changes_text(rel, dflt, mine)
+    keep = set(keep_ids) | {c["id"] for c in changes if c["locked"]}
+    a_seq, b_seq, _, ats, _ = atoms(rel, dflt, mine)
+    # walk the default; at each change take your side when kept
+    result = []
+    ia = 0
+    for cid, (tag, i1, i2, j1, j2) in enumerate(ats):
+        result += a_seq[ia:i1]
+        result += b_seq[j1:j2] if cid in keep else a_seq[i1:i2]
+        ia = i2
+    result += a_seq[ia:]
+    merged = "\n".join(result)
+    # the file ends the way the default does (a final newline or not)
+    if text_of(dflt).endswith("\n"):
+        merged += "\n"
+    return merged.encode("utf-8"), changes
+
+
+# JSON: units are key paths (two levels deep: "bar.layout", "theme.font").
+
+def json_flat(obj, depth=2, prefix=""):
+    res = []
+    if isinstance(obj, dict) and depth > 0:
+        for k, v in obj.items():
+            p = prefix + k if not prefix else prefix + "." + k
+            if isinstance(v, dict) and depth > 1 and v:
+                res += json_flat(v, depth - 1, p)
+            else:
+                res.append((p, v))
+    return res
+
+
+def json_get(obj, path):
+    cur = obj
+    for k in path.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return (False, None)
+        cur = cur[k]
+    return (True, cur)
+
+
+def json_set(obj, path, value):
+    keys = path.split(".")
+    cur = obj
+    for k in keys[:-1]:
+        if not isinstance(cur.get(k), dict):
+            cur[k] = {}
+        cur = cur[k]
+    cur[keys[-1]] = value
+
+
+def json_del(obj, path):
+    keys = path.split(".")
+    cur = obj
+    for k in keys[:-1]:
+        if not isinstance(cur, dict) or k not in cur:
+            return
+        cur = cur[k]
+    if isinstance(cur, dict):
+        cur.pop(keys[-1], None)
+
+
+def json_changes(rel, dflt, mine):
+    try:
+        a = json.loads(text_of(dflt))
+        b = json.loads(text_of(mine))
+    except ValueError:
+        return None
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    keep_default = POLICY.get(rel, {}).get("keep", [])
+    paths = []
+    for p, _ in json_flat(a) + json_flat(b):
+        if p not in paths:
+            paths.append(p)
+    changes = []
+    for p in paths:
+        ha, va = json_get(a, p)
+        hb, vb = json_get(b, p)
+        if ha == hb and va == vb:
+            continue
+        old = json.dumps(va, ensure_ascii=False, indent=2).split("\n") if ha else []
+        new = json.dumps(vb, ensure_ascii=False, indent=2).split("\n") if hb else []
+        old = [mask_secret(l) for l in ([("\"%s\": " % p) + old[0]] + old[1:] if old else [])]
+        new = [mask_secret(l) for l in ([("\"%s\": " % p) + new[0]] + new[1:] if new else [])]
+        ch = {"id": len(changes), "op": "replace" if ha and hb else ("insert" if hb else "delete"), "path": p,
+              "line": 0, "old": old, "new": new, "keep": False, "locked": False, "why": "", "kind": "change",
+              "summary": mask_secret(p + (": " + json.dumps(vb, ensure_ascii=False)[:80] if hb else ""))}
+        if any(SECRET_RE.search(l) for l in new + old) or SECRET_RE.search(p + "="):
+            ch.update(keep=True, locked=True, why="secret")
+        elif hb and any(p == k or p.startswith(k + ".") for k in keep_default):
+            ch.update(keep=True, why="layout")
+        changes.append(ch)
+    return changes
+
+
+def json_merge(rel, dflt, mine, keep_ids):
+    changes = json_changes(rel, dflt, mine)
+    if changes is None:
+        # unreadable JSON: no per-change keep, only a whole-file reset
+        return dflt, []
+    b = json.loads(text_of(mine))
+    result = json.loads(text_of(dflt))
+    keep = set(keep_ids) | {c["id"] for c in changes if c["locked"]}
+    for ch in changes:
+        if ch["id"] not in keep:
+            continue
+        hb, vb = json_get(b, ch["path"])
+        if hb:
+            json_set(result, ch["path"], vb)
+        else:
+            json_del(result, ch["path"])
+    if result == json.loads(text_of(dflt)):
+        return dflt, changes        # nothing kept: Omarchy's file byte for byte
+    # write it the way the default is written: escaped (\u2014) or not
+    escaped = "\\u" in text_of(dflt) and not re.search(r"[^\x00-\x7f]", text_of(dflt))
+    txt = json.dumps(result, ensure_ascii=escaped, indent=2) + "\n"
+    return txt.encode("utf-8"), changes
+
+
+def file_changes(rel, dflt, mine, base=None):
+    if fmt_of(rel) == "json":
+        ch = json_changes(rel, dflt, mine)
+        if ch is not None:
+            return ch, True
+        ch, grouped = changes_text(rel, dflt, mine)[0], False
+    else:
+        ch, grouped = changes_text(rel, dflt, mine)
+    if base is not None:
+        mark_upstream(ch, base, dflt)
+    return ch, grouped
+
+
+def mark_upstream(changes, base, new):
+    """In a copy based on an older default, some differences from today's
+    default are not yours: lines Omarchy added since (missing from your copy)
+    or removed since (still in it). Say so; a reset brings them up to date."""
+    b = set(l.strip() for l in text_of(base).split("\n") if l.strip())
+    n = set(l.strip() for l in text_of(new).split("\n") if l.strip())
+    added, removed = n - b, b - n
+    for c in changes:
+        if c.get("why"):
+            continue
+        old = [l.strip() for l in c.get("old", []) if l.strip()]
+        new_ = [l.strip() for l in c.get("new", []) if l.strip()]
+        if (old or new_) and all(l in added for l in old) and all(l in removed for l in new_):
+            c["why"] = "upstream"
+
+
+def unified(a, b, label_a, label_b, n=3):
+    al = strip_trailing(text_of(a).split("\n"))
+    bl = strip_trailing(text_of(b).split("\n"))
+    res = []
+    for l in difflib.unified_diff(al, bl, label_a, label_b, n=n, lineterm=""):
+        if l.startswith("---") or l.startswith("+++"):
+            continue
+        t = l[:1]
+        res.append({"t": t if t in "+-@" else " ", "s": mask_secret(l[1:]) if t in "+- " else l})
+        if len(res) >= MAX_DIFF_LINES:
+            res.append({"t": "…", "s": ""})
+            break
+    return res
+
+
+def count_changed(a, b):
+    al = strip_trailing(text_of(a).split("\n"))
+    bl = strip_trailing(text_of(b).split("\n"))
+    add = rem = 0
+    for l in difflib.unified_diff(al, bl, n=0, lineterm=""):
+        if l.startswith("+++") or l.startswith("---"):
+            continue
+        if l.startswith("+"):
+            add += 1
+        elif l.startswith("-"):
+            rem += 1
+    return add, rem
+
+
+def lua_syntax_ok(data):
+    """Whether a Lua file balances (statements, brackets, strings). With a
+    luac on the system, its parser answers instead."""
+    _, ok = lua_units(text_of(data))
+    return ok
+
+
+def luac_check(data):
+    """(ok, message) from the newest luac present, or (None, '') without one.
+    Omarchy ships lua51; Hyprland's own Lua is newer, so callers only trust a
+    failure when the same luac accepted the file before."""
+    for c in ("luac5.5", "luac5.4", "luac", "luac5.1"):
+        exe = which(c)
+        if not exe:
+            continue
+        fd, tmp = tempfile.mkstemp(suffix=".lua")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            code, so, se = run([exe, "-p", tmp], timeout=10)
+            if code == 0:
+                return True, ""
+            return False, (se or so).strip().replace(tmp, "file")
+        finally:
+            os.unlink(tmp)
+    return None, ""
+
+
+# ---------------------------------------------------------------- the drift map
+
+def similarity(a, b):
+    al, bl = text_of(a).split("\n"), text_of(b).split("\n")
+    return difflib.SequenceMatcher(None, al, bl, autojunk=False).ratio()
+
+
+def classify(rel, idx=None, known=None, deep=False):
+    """One shipped file: how your copy relates to Omarchy's default."""
+    pol = POLICY.get(rel, {})
+    item = {"rel": rel, "app": app_of(rel), "fmt": fmt_of(rel), "guarded": pol.get("guarded", ""),
+            "note": pol.get("note", ""), "state": "default", "added": 0, "removed": 0, "changes": 0,
+            "sha": "", "stale": None}
+    dflt = default_bytes(rel)
+    if dflt is None:
+        item["state"] = "unshipped"
+        return item, None, None
+    if pol.get("skip"):
+        item["state"] = pol["skip"]
+        return item, dflt, None
+    ls = link_state(rel)
+    if ls:
+        item["state"] = "linked" if ls == "linked" else "blocked"
+        return item, dflt, None
+    path = os.path.join(CONFIG, rel)
+    if not os.path.exists(path):
+        item["state"] = "missing"
+        item["sha"] = "missing"
+        return item, dflt, None
+    if not os.path.isfile(path):
+        item["state"] = "blocked"
+        return item, dflt, None
+    try:
+        mine = read_bytes(path)
+    except OSError:
+        item["state"] = "unreadable"
+        return item, dflt, None
+    item["sha"] = sha(mine)
+    if mine == dflt:
+        return item, dflt, mine
+    if len(mine) > MAX_FILE or len(dflt) > MAX_FILE or is_binary(mine) or is_binary(dflt):
+        item["state"] = "large"
+        return item, dflt, mine
+    item["added"], item["removed"] = count_changed(dflt, mine)
+    if known is None:
+        known = known_old_hashes()
+    olds = old_defaults(rel, idx, deep=deep)
+    if item["sha"] in known.get(rel, set()) or any(d == mine for _, d in olds):
+        item["state"] = "old-default"
+        label = next((l for l, d in olds if d == mine), "")
+        item["stale"] = {"base": label, "exact": True}
+        return item, dflt, mine
+    item["state"] = "customized"
+    changes, _ = file_changes(rel, dflt, mine)
+    item["changes"] = len([c for c in changes if c.get("kind") != "blank"])
+    if item["changes"] == 0:
+        item["state"] = "whitespace"
+    # Is your copy based on an older default? Then Omarchy moved it since.
+    if olds:
+        best = similarity(dflt, mine)
+        base = None
+        for label, d in olds:
+            r = similarity(d, mine)
+            if r > best + 0.0001:
+                best = r
+                base = d
+                item["stale"] = {"base": label, "exact": False}
+        if base is not None:
+            # count only your changes, not the lines Omarchy moved since
+            changes, _ = file_changes(rel, dflt, mine, base)
+            item["changes"] = len([c for c in changes if c.get("kind") != "blank" and c.get("why") != "upstream"])
+    return item, dflt, mine
+
+
+def extras():
+    """Files you added next to Omarchy's in the folders it ships into (listed,
+    never touched), and how many old backups sit beside them."""
+    _, _, rels = shipped()
+    ship = set(rels)
+    res = []
+    backups = 0
+    for d in EXTRA_DIRS:
+        full = os.path.join(CONFIG, d)
+        if link_state(d) or not os.path.isdir(full):
+            continue
+        try:
+            names = sorted(os.listdir(full))
+        except OSError:
+            continue
+        for name in names:
+            rel = d + "/" + name
+            p = os.path.join(full, name)
+            if rel in ship or name.startswith(".configguard-") or not valid_rel(rel):
+                continue
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if BACKUP_RE.search(name):
+                backups += 1
+                continue
+            if name.startswith(".") and name != ".luarc.json":
+                continue
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                size = 0
+            res.append({"rel": rel, "app": app_of(rel), "size": size, "sha": file_sha(p)})
+    return res, backups
+
+
+def scan(record=True):
+    root, kind, rels = shipped()
+    version = omarchy_version()
+    idx = None
+    if record and root:
+        try:
+            with Lock():
+                idx = record_defaults(version, rels)
+        except (Refused, OSError):
+            idx = None
+    known = known_old_hashes()
+    files = []
+    for rel in rels:
+        item, _, _ = classify(rel, idx, known)
+        files.append(item)
+    ex, backups = extras()
+    counts = {}
+    for f in files:
+        counts[f["state"]] = counts.get(f["state"], 0) + 1
+    stale = [f["rel"] for f in files if f.get("stale") and f["state"] in ("customized", "old-default")]
+    apps = []
+    for app in APP_ORDER:
+        fs = [f for f in files if f["app"] == app]
+        xs = [x for x in ex if x["app"] == app]
+        if fs or xs:
+            apps.append({"id": app, "files": fs, "extras": xs})
+    st = load_json(os.path.join(STATE, "state.json"), {})
+    doc = {"ok": bool(root), "source": kind or "", "sourcePath": root or "", "omarchy": version,
+           "skelDiffers": skel_differs(rels) if kind == "omarchy" else False,
+           "apps": apps, "counts": counts, "stale": stale, "backups": backups,
+           "restore": restore_list(5), "health": load_json(os.path.join(STATE, "health.json"), None),
+           "omarchyChanged": st.get("omarchyChanged"), "scannedAt": now(), "healthy": healthy_summary()}
+    doc["healthyFiles"] = len(doc["healthy"])
+    if record:
+        prev = st.get("omarchy")
+        if prev and prev != version:
+            st["omarchyChanged"] = {"from": prev, "to": version, "at": now()}
+            doc["omarchyChanged"] = st["omarchyChanged"]
+        st["omarchy"] = version
+        try:
+            save_json(os.path.join(STATE, "state.json"), st)
+        except OSError:
+            pass
+    return doc
+
+
+def healthy_summary():
+    """Per tracked file: how many healthy versions are kept, the newest, and
+    whether the file on disk is still that one."""
+    res = []
+    for rel, hist in sorted(healthy_index().items()):
+        if not hist or not valid_rel(rel):
+            continue
+        try:
+            cur = file_sha(user_path(rel))
+        except Refused:
+            cur = ""
+        res.append({"rel": rel, "count": len(hist), "ts": hist[0]["ts"], "current": hist[0]["sha"] == cur,
+                    "cur": cur, "sha": hist[0]["sha"]})
+    return res
+
+
+def skel_differs(rels):
+    """A dev-linked $OMARCHY_PATH can ship other defaults than the installed
+    package's /etc/skel; say so rather than guess which one you meant."""
+    sk = os.path.join(SKEL, ".config")
+    if not os.path.isdir(sk) or os.path.realpath(sk) == os.path.realpath(os.path.join(OMARCHY_PATH, "config")):
+        return False
+    for rel in rels:
+        a = default_bytes(rel)
+        p = os.path.join(sk, rel)
+        if os.path.isfile(p) and not os.path.islink(p):
+            try:
+                if read_bytes(p) != a:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def file_detail(rel, deep=True):
+    root, _, rels = shipped()
+    if rel not in rels:
+        raise Refused("not-shipped", rel)
+    item, dflt, mine = classify(rel, deep=deep)
+    doc = {"ok": True, "file": item, "changes": [], "diff": [], "grouped": True, "three": None}
+    if dflt is None or mine is None or item["state"] in ("large",):
+        if item["state"] == "missing" and dflt is not None:
+            doc["diff"] = [{"t": "+", "s": mask_secret(l)} for l in strip_trailing(text_of(dflt).split("\n"))[:MAX_DIFF_LINES]]
+        return doc
+    base = None
+    if item.get("stale"):
+        olds = old_defaults(rel, deep=deep)
+        base = next((d for l, d in olds if l == item["stale"]["base"]), None)
+    changes, grouped = file_changes(rel, dflt, mine, base)
+    doc["changes"] = [c for c in changes if c.get("kind") != "blank"]
+    doc["grouped"] = grouped
+    doc["diff"] = unified(dflt, mine, "default", "yours")
+    if base is not None:
+        doc["three"] = three_way(rel, base, dflt, mine, item["stale"]["base"])
+    return doc
+
+
+def three_way(rel, base, new, mine, base_label):
+    """What Omarchy changed (old default -> new default), next to what you
+    changed (old default -> yours), and whether git merge-file can carry
+    Omarchy's change into your copy without a conflict."""
+    res = {"base": base_label, "omarchy": unified(base, new, "old", "new"), "yours": unified(base, mine, "old", "yours"),
+           "mergeable": False, "conflicts": None}
+    merged = merge3(base, new, mine)
+    if merged is not None:
+        data, conflicts = merged
+        res["conflicts"] = conflicts
+        res["mergeable"] = conflicts == 0 and data != mine
+        if conflicts == 0:
+            res["result"] = unified(mine, data, "yours", "merged")
+    return res
+
+
+def merge3(base, new, mine):
+    """(merged bytes, conflicts) via `git merge-file -p` on temp copies, or None."""
+    if not which("git"):
+        return None
+    d = tempfile.mkdtemp(prefix="configguard-merge-")
+    try:
+        paths = []
+        for name, data in (("yours", mine), ("base", base), ("omarchy", new)):
+            p = os.path.join(d, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            paths.append(p)
+        try:
+            pr = subprocess.run(["git", "merge-file", "-p", "-L", "yours", "-L", "old default", "-L", "new default"] + paths,
+                                capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if pr.returncode < 0 or pr.returncode > 127:
+            return None
+        return pr.stdout, pr.returncode
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- restore points
+
+def restore_dir():
+    return os.path.join(STATE, "restore")
+
+
+def new_restore_id():
+    return time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + os.urandom(3).hex()
+
+
+def restore_list(limit=RESTORE_KEEP):
+    """Restore points, newest first (by the time each was taken)."""
+    d = restore_dir()
+    res = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return res
+    for name in names:
+        if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", name):
+            continue
+        m = load_json(os.path.join(d, name, "manifest.json"), None)
+        if not isinstance(m, dict):
+            continue
+        res.append({"id": name, "time": m.get("time") or 0, "action": m.get("action"), "label": m.get("label", ""),
+                    "files": [f.get("rel") for f in m.get("files", [])], "undone": bool(m.get("undone")),
+                    "of": m.get("of")})
+    res.sort(key=lambda r: r["time"], reverse=True)
+    return res[:limit]
+
+
+class Transaction:
+    """Writes to ~/.config with a restore point taken first: each file's
+    previous bytes are copied into the restore point and, the way
+    omarchy-refresh-config does, beside the file as <file>.bak.<epoch>.
+    Every write is atomic and checked against the sha the caller previewed."""
+
+    def __init__(self, action, label="", of=None, bak=True):
+        self.id = new_restore_id()
+        self.dir = os.path.join(restore_dir(), self.id)
+        self.manifest = {"id": self.id, "time": now(), "action": action, "label": label, "files": [], "of": of,
+                         "version": VERSION}
+        self.bak = bak
+        self.baks = []
+
+    def _save(self):
+        save_json(os.path.join(self.dir, "manifest.json"), self.manifest)
+
+    def write(self, rel, data, expect, mode=None):
+        path = user_path(rel)
+        cur = file_sha(path)
+        if expect is not None and cur != expect:
+            raise Refused("changed", rel)
+        if cur in ("link", "unreadable"):
+            raise Refused("linked" if cur == "link" else "unreadable", rel)
+        entry = {"rel": rel, "before": cur, "after": sha(data), "blob": None, "mode": None}
+        ensure_dir(os.path.join(self.dir, "files"))
+        if cur != "missing":
+            before = read_bytes(path)
+            entry["mode"] = stat.S_IMODE(os.lstat(path).st_mode)
+            blob = "files/%d" % len(self.manifest["files"])
+            atomic_write(os.path.join(self.dir, blob), before, mode=0o600)
+            entry["blob"] = blob
+            if self.bak and before != data:
+                self.baks.append(write_bak(path, before, entry["mode"]))
+        self.manifest["files"].append(entry)
+        self._save()
+        atomic_write(path, data, mode=mode if mode is not None else entry["mode"], expect=cur)
+        return entry
+
+    def remove(self, rel, expect, dest=None):
+        """Move a file out of ~/.config (into `dest`), keeping it in the restore point."""
+        path = user_path(rel)
+        cur = file_sha(path)
+        if cur != expect:
+            raise Refused("changed", rel)
+        data = read_bytes(path)
+        entry = {"rel": rel, "before": cur, "after": "missing", "blob": "files/%d" % len(self.manifest["files"]),
+                 "mode": stat.S_IMODE(os.lstat(path).st_mode)}
+        ensure_dir(os.path.join(self.dir, "files"))
+        atomic_write(os.path.join(self.dir, entry["blob"]), data, mode=0o600)
+        self.manifest["files"].append(entry)
+        self._save()
+        if dest:
+            ensure_dir(os.path.dirname(dest))
+            atomic_write(dest, data, mode=0o600)
+        if file_sha(path) != cur:
+            raise Refused("changed", rel)
+        os.unlink(path)
+        return entry
+
+    def done(self):
+        if self.manifest["files"]:
+            self._save()
+            prune_restore()
+        return self.id
+
+
+def write_bak(path, data, mode):
+    """omarchy-refresh-config's backup: <file>.bak.<epoch>, never overwriting one."""
+    t = int(now())
+    while True:
+        bak = "%s.bak.%d" % (path, t)
+        if not os.path.lexists(bak):
+            break
+        t += 1
+    atomic_write(bak, data, mode=mode or 0o644)
+    return bak
+
+
+def prune_restore():
+    for r in restore_list(10 ** 6)[RESTORE_KEEP:]:
+        shutil.rmtree(os.path.join(restore_dir(), r["id"]), ignore_errors=True)
+
+
+def load_restore(rid):
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", rid or ""):
+        raise Refused("no-restore-point", rid or "")
+    m = load_json(os.path.join(restore_dir(), rid, "manifest.json"), None)
+    if not isinstance(m, dict):
+        raise Refused("no-restore-point", rid)
+    return m
+
+
+def undo(rid=None, force=False):
+    """Put back every file of a restore point (the newest not undone yet).
+    Refuses a file that changed after that reset unless `force`; undo itself
+    is a restore point, so it can be undone too."""
+    with Lock():
+        if not rid:
+            cands = [r for r in restore_list(RESTORE_KEEP) if not r["undone"]]
+            if not cands:
+                raise Refused("nothing-to-undo")
+            rid = cands[0]["id"]
+        m = load_restore(rid)
+        if m.get("undone"):
+            raise Refused("already-undone", rid)
+        # check every file first: all or nothing
+        for f in m.get("files", []):
+            path = user_path(f["rel"])
+            cur = file_sha(path)
+            if cur != f["after"] and not force:
+                raise Refused("changed", f["rel"])
+        tx = Transaction("undo", m.get("label", ""), of=rid, bak=False)
+        for f in reversed(m.get("files", [])):
+            path = user_path(f["rel"])
+            cur = file_sha(path)
+            if f["before"] == "missing":
+                if cur != "missing":
+                    tx.remove(f["rel"], cur)
+            else:
+                data = read_bytes(os.path.join(restore_dir(), rid, f["blob"]))
+                if sha(data) != f["before"]:
+                    raise Refused("restore-point-damaged", f["rel"])
+                tx.write(f["rel"], data, cur, mode=f.get("mode"))
+        m["undone"] = True
+        save_json(os.path.join(restore_dir(), rid, "manifest.json"), m)
+        tx.done()
+        return {"ok": True, "undid": rid, "restore": tx.id, "files": [f["rel"] for f in m.get("files", [])]}
+
+
+# ---------------------------------------------------------------- healthy versions of the Hyprland config
+
+def hypr_files():
+    """Every Hyprland config file of yours: the top level of ~/.config/hypr."""
+    d = os.path.join(CONFIG, "hypr")
+    res = []
+    if link_state("hypr") or not os.path.isdir(d):
+        return res
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if (name.endswith(".lua") or name.endswith(".conf")) and not BACKUP_RE.search(name) and os.path.isfile(p) \
+                and not os.path.islink(p) and not name.startswith(".configguard-"):
+            res.append("hypr/" + name)
+    return res
+
+
+def healthy_index():
+    idx = load_json(os.path.join(STATE, "healthy.json"), {})
+    return idx if isinstance(idx, dict) else {}
+
+
+def record_healthy(rels):
+    """Remember these files as they are now: Hyprland just loaded them with
+    no errors. Only a version that differs from the newest one is added."""
+    idx = healthy_index()
+    added = []
+    for rel in rels:
+        path = os.path.join(CONFIG, rel)
+        try:
+            data = read_bytes(path)
+        except OSError:
+            continue
+        if len(data) > MAX_FILE or is_binary(data):
+            continue
+        h = sha(data)
+        hist = idx.get(rel) or []
+        if hist and hist[0]["sha"] == h:
+            continue
+        put_blob(data)
+        hist.insert(0, {"sha": h, "ts": now(), "size": len(data)})
+        idx[rel] = hist[:HEALTHY_KEEP]
+        added.append(rel)
+    if added:
+        save_json(os.path.join(STATE, "healthy.json"), idx)
+        gc_blobs()
+    return added
+
+
+def last_healthy(rel, cur_sha):
+    for h in healthy_index().get(rel) or []:
+        if h["sha"] != cur_sha and get_blob(h["sha"]) is not None:
+            return h
+    return None
+
+
+def gc_blobs():
+    """Drop stored versions nothing points at any more."""
+    keep = set()
+    for hist in healthy_index().values():
+        for h in hist:
+            keep.add(h.get("sha"))
+    for ver in load_json(os.path.join(STATE, "defaults", "index.json"), {}).values():
+        if isinstance(ver, dict):
+            keep.update(v for k, v in ver.items() if not k.startswith("_"))
+    base = os.path.join(STATE, "blobs")
+    for p in glob.glob(os.path.join(base, "??", "*")):
+        if os.path.basename(p) not in keep:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- Hyprland's own verdict
+
+# Hyprland's Lua API (top-level hl.* functions), from hyprwm/Hyprland main
+# 361cb00 (2026-12-07), src/config/lua/bindings. Used for "did you mean".
+HL_NAMES = ("active alter_zorder animation bind bring_to_top center change_id clear_crashed_lockscreen clear_tags close "
+            "config create curve cycle_next define_submap deny_from_group device dispatch dpms drag env event exec_cmd "
+            "exec_raw exit float focus force_idle fullscreen fullscreen_state gesture get get_active_monitor "
+            "get_active_special_workspace get_active_window get_active_workspace get_config get_current_submap "
+            "get_cursor_pos get_devices get_last_window get_last_workspace get_layers get_loaded_plugins get_monitor "
+            "get_monitor_at get_monitor_at_cursor get_monitors get_scrolling_offset get_urgent_window get_window "
+            "get_windows get_workspace get_workspace_windows get_workspaces is_key_down kill layer_rule layout load lock "
+            "monitor move move_to_corner move_window next on pass permission pin prev pseudo rename resize "
+            "send_key_state send_shortcut set_prop set_scrolling_offset show signal submap swap swap_monitors tag timer "
+            "toggle toggle_special unbind version window_rule workspace_rule plugin dsp").split()
+KEY_HINTS = {"ENTER": "RETURN", "ESC": "ESCAPE", "DEL": "DELETE", "INS": "INSERT", "PGUP": "PAGE_UP",
+             "PGDN": "PAGE_DOWN", "CTRL_R": "Control_R", "CTRL_L": "Control_L", "ALT_R": "Alt_R", "ALT_L": "Alt_L",
+             "WIN": "SUPER", "CMD": "SUPER", "MOD": "SUPER", "MAINMOD": "SUPER", "BACKSPACE": "BackSpace",
+             "PRINTSCREEN": "PRINT", "PRTSC": "PRINT", "SPACEBAR": "SPACE"}
+
+
+def in_session():
+    return bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and bool(which("hyprctl"))
+
+
+def hyprctl_json(*args, timeout=5):
+    code, so, _ = run(["hyprctl", "-j"] + list(args), timeout=timeout)
+    if code != 0:
+        return None
+    try:
+        return json.loads(so)
+    except ValueError:
+        return None
+
+
+def live_errors():
+    """`hyprctl -j configerrors`: what the running Hyprland holds right now.
+    None when Hyprland can't be asked."""
+    j = hyprctl_json("configerrors")
+    if j is None:
+        return None
+    if isinstance(j, list):
+        return [str(x) for x in j if str(x).strip()]
+    return None
+
+
+def verify_errors():
+    """`Hyprland --verify-config`: Hyprland reads ~/.config/hypr/hyprland.lua
+    and everything it requires without starting, then exits 0 (clean) or 1.
+    Works from a text console, where hyprctl has nothing to ask."""
+    exe = which("Hyprland") or which("hyprland")
+    if not exe:
+        return None
+    env = dict(os.environ)
+    if not env.get("XDG_RUNTIME_DIR"):
+        rd = "/run/user/%d" % os.getuid()
+        if os.path.isdir(rd):
+            env["XDG_RUNTIME_DIR"] = rd
+        else:
+            return None
+    code, so, se = run([exe, "--verify-config"], timeout=30, env=env)
+    if code not in (0, 1):
+        return None
+    txt = so + "\n" + se
+    m = re.search(r"=+\s*Config parsing result:\s*\n(.*)", txt, re.S)
+    body = m.group(1) if m else ("" if code == 0 else txt)
+    errs = [l for l in body.split("\n") if l.strip() and not l.startswith("[") and "Hyprland" not in l[:12]]
+    if code == 1 and not errs:
+        errs = ["Hyprland reported an unreadable config, without details"]
+    return errs if code == 1 else []
+
+
+def group_errors(lines):
+    """Hyprland joins its errors with newlines; a Lua traceback adds more
+    lines to the error above it."""
+    errs = []
+    for l in lines:
+        if not l.strip() or l.startswith("Your config has errors") or l.startswith("\u26a0 Emergency"):
+            continue
+        cont = l[:1] in (" ", "\t") or l.startswith("stack traceback") or l.startswith("[C]") or l.startswith("...")
+        if cont and errs and not re.match(r"^\.\.\.[^ ]*\.lua:\d+:", l):
+            errs[-1]["trace"].append(l.strip())
+        else:
+            errs.append({"raw": l.strip(), "trace": []})
+    return errs[:30]
+
+
+def resolve_location(path):
+    """A path in an error (absolute, or shortened by Lua to '...tail.lua') to
+    ('user', rel) for ~/.config, ('omarchy', path) for Omarchy's defaults."""
+    if not path:
+        return None, None
+    cands = []
+    if path.startswith("..."):
+        tail = path[3:]
+        for rel in hypr_files():
+            if (os.path.join(CONFIG, rel)).endswith(tail):
+                cands.append(("user", rel))
+        if not cands:
+            for p in glob.glob(os.path.join(OMARCHY_PATH, "default", "hypr", "**", "*.lua"), recursive=True):
+                if p.endswith(tail):
+                    cands.append(("omarchy", p))
+        return cands[0] if len(cands) == 1 else (None, None)
+    ap = os.path.normpath(path)
+    base = os.path.realpath(CONFIG)
+    for root in (CONFIG, base):
+        if ap.startswith(root.rstrip("/") + "/"):
+            rel = ap[len(root.rstrip("/")) + 1:]
+            return ("user", rel) if valid_rel(rel) else (None, None)
+    if ap.startswith(OMARCHY_PATH.rstrip("/") + "/"):
+        return "omarchy", ap
+    return None, None
+
+
+def module_location(mod):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", mod or ""):
+        return None, None
+    parts = mod.split(".")
+    if parts[0] == "default":
+        return "omarchy", os.path.join(OMARCHY_PATH, *parts) + ".lua"
+    return "user", "/".join(parts) + ".lua"
+
+
+LOC_RE = re.compile(r"^(?P<path>(?:\.\.\.|/)[^:]*?\.(?:lua|conf)):(?P<line>\d+):\s?(?P<msg>.*)$")
+
+
+def parse_error(e):
+    """Where an error points (whose file, which line) and what it says."""
+    raw = e["raw"]
+    msg = raw
+    owner = rel = None
+    line = 0
+    module = None
+    m = re.match(r"^Config error in file (.+?) at line (\d+): (.*)$", raw)
+    if m:
+        owner, rel = resolve_location(m.group(1))
+        return {"owner": owner, "rel": rel, "line": int(m.group(2)), "msg": m.group(3), "module": None, "legacy": True}
+    m = re.match(r'^require\("([^"]+)"\): (.*)$', raw)
+    if m:
+        module = m.group(1)
+        msg = m.group(2)
+        owner, rel = module_location(module)
+    m = LOC_RE.match(msg)
+    if m:
+        o2, r2 = resolve_location(m.group("path"))
+        if o2:
+            owner, rel = o2, r2
+        line = int(m.group("line"))
+        msg = m.group("msg")
+    else:
+        m = re.match(r"^\?:\?:\s?(.*)$", msg)
+        if m:
+            msg = m.group(1)
+    # An error inside Omarchy's defaults that your file led to: name your line.
+    if owner == "omarchy":
+        for t in e.get("trace", []):
+            m = re.match(r"^(?P<path>(?:\.\.\.|/)[^:]*?\.lua):(?P<line>\d+):", t)
+            if m:
+                o2, r2 = resolve_location(m.group("path"))
+                if o2 == "user":
+                    return {"owner": "user", "rel": r2, "line": int(m.group("line")), "msg": msg, "module": module,
+                            "via": rel, "viaLine": line}
+    return {"owner": owner, "rel": rel, "line": line, "msg": msg, "module": module}
+
+
+def o_names():
+    names = set()
+    for p in glob.glob(os.path.join(OMARCHY_PATH, "default", "hypr", "**", "*.lua"), recursive=True):
+        try:
+            t = open(p, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        names.update(re.findall(r"function o\.([A-Za-z_]\w*)", t))
+        names.update(re.findall(r"^o\.([A-Za-z_]\w*)\s*=", t, re.M))
+    return sorted(names)
+
+
+def options_list():
+    """Hyprland's option names, from `hyprctl -j descriptions`, cached."""
+    cache = os.path.join(STATE, "options.json")
+    j = load_json(cache, None)
+    if isinstance(j, list) and j:
+        return j
+    d = hyprctl_json("descriptions", timeout=8)
+    names = []
+    if isinstance(d, list):
+        for x in d:
+            if isinstance(x, dict) and isinstance(x.get("value"), str):
+                names.append(x["value"].replace(":", "."))
+    if names:
+        try:
+            save_json(cache, sorted(set(names)))
+        except OSError:
+            pass
+    return names
+
+
+def close_match(word, vocab):
+    m = difflib.get_close_matches(word, vocab, n=1, cutoff=0.72)
+    return m[0] if m else ""
+
+
+def explain(p, code_line):
+    """The kind of problem, in words the panel and the terminal turn into a
+    sentence, with a suggestion when one is safe to make."""
+    msg = p.get("msg") or ""
+    ex = {"kind": "other", "name": "", "suggest": "", "near": ""}
+    m = re.search(r"near '([^']*)'|near (<eof>)", msg)
+    near = (m.group(1) or m.group(2)) if m else ""
+    if p.get("legacy"):
+        ex["kind"] = "legacy"
+    elif re.search(r"execution timed out|timed out", msg):
+        ex["kind"] = "timeout"
+    elif re.search(r"unexpected symbol|expected near|'[^']+' expected|expected \(to close|unfinished (long )?(string|comment)|"
+                   r"malformed number|<eof>|invalid escape|unexpected end|syntax error", msg):
+        ex.update(kind="syntax", near=near)
+    elif re.search(r"attempt to call a nil value", msg):
+        m = re.search(r"\((global|field|method) '([^']+)'\)", msg)
+        name = m.group(2) if m else ""
+        qual = ""
+        if name and code_line:
+            m2 = re.search(r"([A-Za-z_][\w.]*)[.:]" + re.escape(name) + r"\s*[({\"']", code_line)
+            qual = m2.group(1) if m2 else ""
+        ex.update(kind="nil-call", name=(qual + "." if qual else "") + name)
+        if qual == "o":
+            s = close_match(name, o_names())
+            ex["suggest"] = "o." + s if s else ""
+        elif qual == "hl":
+            s = close_match(name, HL_NAMES)
+            ex["suggest"] = "hl." + s if s else ""
+        elif name:
+            s = close_match(name, ["o", "hl"] + HL_NAMES)
+            ex["suggest"] = s
+    elif re.search(r"attempt to index a nil value", msg):
+        m = re.search(r"\((global|field|local|upvalue) '([^']+)'\)", msg)
+        ex.update(kind="nil-index", name=m.group(2) if m else "")
+    elif re.search(r"unknown config key '([^']+)'", msg):
+        name = re.search(r"unknown config key '([^']+)'", msg).group(1)
+        ex.update(kind="unknown-option", name=name)
+        s = close_match(name, options_list())
+        ex["suggest"] = s if s != name else ""
+    elif re.search(r"error setting '([^']+)'", msg):
+        ex.update(kind="bad-value", name=re.search(r"error setting '([^']+)'", msg).group(1))
+    elif re.search(r'Unknown keysym: "([^"]+)"', msg) or "failed to parse key string" in msg:
+        m = re.search(r'Unknown keysym: "([^"]+)"', msg)
+        key = m.group(1) if m else ""
+        ex.update(kind="key", name=key)
+        m2 = re.search(r'did you mean "([^"]+)"', msg)
+        ex["suggest"] = m2.group(1) if m2 else KEY_HINTS.get(key.upper(), "")
+    elif re.search(r"module '([^']+)' not found", msg):
+        mod = re.search(r"module '([^']+)' not found", msg).group(1)
+        ex.update(kind="missing-module", name=mod)
+    elif re.search(r"^hl\.(bind|dispatch): ", msg) or "dispatcher" in msg:
+        ex["kind"] = "dispatcher"
+    elif re.search(r"bad argument|expected a table|expected a |must be |argument must be|is required", msg):
+        m = re.match(r"^(hl\.[\w.]+|o\.[\w.]+)", msg)
+        ex.update(kind="type", name=m.group(1) if m else "")
+    return ex
+
+
+def code_context(rel, line, around=2):
+    if not rel or not line:
+        return []
+    try:
+        path = user_path(rel)
+        lines = text_of(read_bytes(path)).split("\n")
+    except (Refused, OSError):
+        return []
+    lo, hi = max(1, line - around), min(len(lines), line + around)
+    return [{"n": k, "s": mask_secret(lines[k - 1])[:200], "hit": k == line} for k in range(lo, hi + 1)]
+
+
+def hypr_versions():
+    j = hyprctl_json("version")
+    if isinstance(j, dict):
+        return str(j.get("tag") or j.get("version") or j.get("commit") or "")[:40]
+    return ""
+
+
+def duplicate_binds():
+    """Keys that do two things at once: the same keys bound twice in the same
+    submap (o.bind on a key Omarchy already binds, instead of o.rebind)."""
+    j = hyprctl_json("binds", timeout=5)
+    if not isinstance(j, list):
+        return []
+    seen = {}
+    for b in j:
+        if not isinstance(b, dict):
+            continue
+        if b.get("release") or b.get("mouse") or b.get("non_consuming") or b.get("catch_all") or b.get("catchall"):
+            continue
+        key = (str(b.get("submap", "")), int(b.get("modmask", 0) or 0), str(b.get("key", "")).lower(),
+               int(b.get("keycode", 0) or 0), bool(b.get("long_press") or b.get("longPress")))
+        if not key[2] and not key[3]:
+            continue
+        seen.setdefault(key, []).append((str(b.get("key", "")), str(b.get("description") or b.get("dispatcher") or "")[:60]))
+    res = []
+    for (sub, mod, key, code, _), entries in seen.items():
+        if len(entries) > 1:
+            shown = entries[0][0]
+            res.append({"mods": mod_names(mod), "key": shown.upper() if len(shown) == 1 else shown, "submap": sub,
+                        "what": [d for _, d in entries][:3]})
+    return res[:10]
+
+
+def mod_names(mask):
+    names = [(64, "SUPER"), (4, "CTRL"), (8, "ALT"), (1, "SHIFT")]
+    return " + ".join(n for bit, n in names if mask & bit)
+
+
+def shell_health():
+    """The rule the shell itself applies to shell.json (shell/shell.qml,
+    applyShellConfig): a JSON object with "version": 1, or the shell quietly
+    uses the defaults and won't save bar changes."""
+    p = os.path.join(CONFIG, "omarchy", "shell.json")
+    if not os.path.exists(p):
+        return {"ok": True, "state": "missing"}
+    if os.path.islink(p):
+        return {"ok": True, "state": "linked"}
+    try:
+        txt = text_of(read_bytes(p))
+    except OSError:
+        return {"ok": False, "state": "unreadable"}
+    if not txt.strip():
+        return {"ok": True, "state": "empty"}
+    try:
+        j = json.loads(txt)
+    except ValueError as e:
+        line = getattr(e, "lineno", 0)
+        return {"ok": False, "state": "parse", "line": line, "msg": str(e)[:160],
+                "code": code_context("omarchy/shell.json", line)}
+    if not isinstance(j, dict):
+        return {"ok": False, "state": "not-object"}
+    if j.get("version") != 1:
+        return {"ok": False, "state": "version"}
+    return {"ok": True, "state": "ok"}
+
+
+def health(record=True):
+    """Hyprland's errors (live, or from --verify-config at a console), each
+    explained and tied to your file and its last healthy version; deprecated
+    options; keys bound twice; and shell.json."""
+    mode = "none"
+    lines = None
+    if in_session():
+        lines = live_errors()
+        if lines is not None:
+            mode = "live"
+    if lines is None:
+        lines = verify_errors()
+        if lines is not None:
+            mode = "verify"
+    errors = []
+    for e in group_errors(lines or []):
+        p = parse_error(e)
+        code = code_context(p.get("rel"), p.get("line")) if p.get("owner") == "user" else []
+        hit = next((c["s"] for c in code if c["hit"]), "")
+        ex = explain(p, hit)
+        item = dict(p)
+        item.update({"raw": mask_secret(e["raw"])[:300], "trace": [mask_secret(t)[:160] for t in e["trace"][:6]],
+                     "explain": ex, "code": code, "healthy": None, "unchanged": False})
+        if p.get("owner") == "user" and p.get("rel"):
+            try:
+                path = user_path(p["rel"])
+                cur = file_sha(path)
+            except Refused:
+                cur = ""
+            hist = healthy_index().get(p["rel"]) or []
+            if hist and hist[0]["sha"] == cur:
+                # this file is exactly as it was when Hyprland last loaded it
+                # cleanly: the change came from somewhere else (an update,
+                # or another file)
+                item["unchanged"] = True
+            h = last_healthy(p["rel"], cur)
+            if h and cur not in ("missing", "link", ""):
+                data = get_blob(h["sha"])
+                mine = read_bytes(path)
+                item["healthy"] = {"ts": h["ts"], "sha": h["sha"], "cur": cur, "diff": unified(data, mine, "healthy", "now")}
+            elif h and cur == "missing":
+                item["healthy"] = {"ts": h["ts"], "sha": h["sha"], "cur": "missing", "diff": []}
+            if ex["kind"] == "missing-module" and cur == "missing":
+                item["missing"] = True
+        errors.append(item)
+    st = load_json(os.path.join(STATE, "state.json"), {})
+    doc = {"ok": True, "mode": mode, "hyprland": {"ok": not errors if mode != "none" else None, "errors": errors},
+           "deprecated": [], "duplicates": [], "shell": shell_health(), "checkedAt": now(),
+           "updated": None}
+    if mode == "live":
+        dep = hyprctl_json("deprecated-config")
+        if isinstance(dep, list):
+            doc["deprecated"] = [mask_secret(str(x))[:200] for x in dep if str(x).strip()][:10]
+        doc["duplicates"] = duplicate_binds()
+        hv = hypr_versions()
+        if hv:
+            if st.get("hyprland") and st["hyprland"] != hv:
+                st["hyprlandChanged"] = {"from": st["hyprland"], "to": hv, "at": now()}
+            st["hyprland"] = hv
+    doc["updated"] = recent_update(st)
+    if record:
+        try:
+            with Lock():
+                if mode in ("live", "verify") and not errors:
+                    record_healthy(hypr_files())
+                if doc["shell"]["ok"] and doc["shell"].get("state") == "ok":
+                    record_healthy(["omarchy/shell.json"])
+                save_json(os.path.join(STATE, "health.json"), doc)
+                save_json(os.path.join(STATE, "state.json"), st)
+        except (Refused, OSError):
+            pass
+    return doc
+
+
+def recent_update(st):
+    """The newest Hyprland or Omarchy version change Config Guard saw."""
+    best = None
+    for key, what in (("hyprlandChanged", "Hyprland"), ("omarchyChanged", "Omarchy")):
+        c = st.get(key)
+        if isinstance(c, dict) and (not best or c.get("at", 0) > best["at"]):
+            best = {"what": what, "from": c.get("from"), "to": c.get("to"), "at": c.get("at", 0)}
+    return best
+
+
+# ---------------------------------------------------------------- writing, checked by Hyprland
+
+def error_probe():
+    """How to ask Hyprland whether the config loads: the live compositor
+    (reload, then configerrors) or, at a console, --verify-config."""
+    if in_session() and live_errors() is not None:
+        return "live"
+    if (which("Hyprland") or which("hyprland")) and verify_errors() is not None:
+        return "verify"
+    return "none"
+
+
+def probe_errors(mode):
+    if mode == "live":
+        run(["hyprctl", "reload"], timeout=15)
+        time.sleep(0.3)
+        return live_errors() or []
+    if mode == "verify":
+        return verify_errors() or []
+    return []
+
+
+def added_errors(before, after):
+    """Errors in `after` that weren't in `before`, counted as a multiset."""
+    rest = list(before)
+    added = []
+    for e in after:
+        if e in rest:
+            rest.remove(e)
+        else:
+            added.append(e)
+    return added
+
+
+def checked_write(action, label, writes, of=None, verify=True):
+    """writes: [(rel, data, expect_sha)]. Takes the restore point, writes
+    every file, and when a Hyprland file changed, asks Hyprland: if the new
+    files add an error, everything is put back as it was (and the answer
+    says why). Returns the result document."""
+    touches_hypr = any(r.startswith("hypr/") and r.endswith(".lua") for r, _, _ in writes)
+    mode = error_probe() if (verify and touches_hypr) else "none"
+    if mode == "verify":
+        before = probe_errors(mode)
+    elif mode == "live":
+        before = live_errors() or []
+    else:
+        before = []
+    tx = Transaction(action, label, of=of)
+    written = []
+    try:
+        for rel, data, expect in writes:
+            tx.write(rel, data, expect)
+            written.append(rel)
+    except Refused:
+        # put back what was already written before refusing
+        rollback(tx)
+        raise
+    rid = tx.done()
+    res = {"ok": True, "restore": rid, "written": written, "baks": [os.path.relpath(b, CONFIG) for b in tx.baks],
+           "verified": mode}
+    if mode != "none":
+        new = added_errors(before, probe_errors(mode))
+        if new:
+            rollback(tx)
+            if mode == "live":
+                run(["hyprctl", "reload"], timeout=15)
+            res = {"ok": False, "error": "hyprland-refused", "errors": [mask_secret(e)[:300] for e in new[:5]],
+                   "written": [], "restore": None, "verified": mode}
+            return res
+    if mode == "live" or in_session():
+        for rel in written:
+            for cmd in AFTER_RESET.get(rel, []):
+                if which(cmd):
+                    run([cmd], timeout=20)
+    return res
+
+
+def rollback(tx):
+    """Undo a transaction in place (newest write first)."""
+    for f in reversed(tx.manifest["files"]):
+        try:
+            path = user_path(f["rel"])
+            if file_sha(path) != f["after"]:
+                continue
+            if f["before"] == "missing":
+                os.unlink(path)
+            else:
+                data = read_bytes(os.path.join(tx.dir, f["blob"]))
+                atomic_write(path, data, mode=f.get("mode"), expect=f["after"])
+        except (Refused, OSError):
+            continue
+    for b in tx.baks:
+        try:
+            os.unlink(b)
+        except OSError:
+            pass
+    shutil.rmtree(tx.dir, ignore_errors=True)
+
+
+def plan_reset(rel, keep=None):
+    """What a reset of one file would write. `keep`: ids of the changes to
+    keep (None = the ones kept by default: your secrets and identity always,
+    Omarchy settings and the bar layout unless unticked)."""
+    item, dflt, mine = classify(rel)
+    st = item["state"]
+    if st in ("default", "unshipped", "app-owned", "linked", "blocked", "unreadable"):
+        return {"rel": rel, "state": st, "skip": st}
+    if st == "large":
+        result, changes = dflt, []
+    elif st == "missing":
+        result, changes = dflt, []
+    else:
+        changes, _ = file_changes(rel, dflt, mine)
+        ids = [c["id"] for c in changes if c["keep"]] if keep is None else list(keep)
+        ids = [i for i in ids if isinstance(i, int)]
+        result, changes = apply_keep(rel, dflt, mine, ids)
+    kept = [c["id"] for c in changes if c["keep"] or c["locked"]] if keep is None else \
+        sorted(set(keep) | {c["id"] for c in changes if c["locked"]})
+    plan = {"rel": rel, "state": st, "expect": item["sha"], "kept": [k for k in kept if any(c["id"] == k for c in changes)],
+            "guarded": item["guarded"], "result": result, "skip": ""}
+    if mine is not None and result == mine:
+        plan["skip"] = "nothing-to-reset"
+    if fmt_of(rel) == "lua" and result != dflt and mine is not None:
+        if lua_syntax_ok(dflt) and lua_syntax_ok(mine) and not lua_syntax_ok(result):
+            plan["skip"] = "keep-unsafe"
+        else:
+            ok_mine, _ = luac_check(mine)
+            if ok_mine:
+                ok_res, why = luac_check(result)
+                if ok_res is False:
+                    plan["skip"] = "keep-unsafe"
+    if fmt_of(rel) == "json" and result != dflt:
+        try:
+            json.loads(text_of(result))
+        except ValueError:
+            plan["skip"] = "keep-unsafe"
+    plan["diff"] = unified(mine if mine is not None else b"", result, "yours", "after")
+    return plan
+
+
+def targets(spec):
+    """A file, an app id, or "all"."""
+    _, _, rels = shipped()
+    if spec == "all":
+        return rels, True
+    if spec in APP_ORDER:
+        return [r for r in rels if app_of(r) == spec], True
+    if spec in rels:
+        return [spec], False
+    raise Refused("not-shipped", spec)
+
+
+def do_reset(specs, keep_map=None, expect_map=None, confirm_monitors=False, dry=False):
+    keep_map = keep_map or {}
+    expect_map = expect_map or {}
+    with Lock():
+        plans = []
+        for spec in specs:
+            rels, many = targets(spec)
+            for rel in rels:
+                if any(p["rel"] == rel for p in plans):
+                    continue
+                pol = POLICY.get(rel, {})
+                if pol.get("guarded") and many:
+                    # left out of app/all resets when it is yours; a missing
+                    # one is put back like any other file (as the panel shows)
+                    p = plan_reset(rel, None)
+                    if p.get("state") not in ("missing",) and not p.get("skip"):
+                        p = {"rel": rel, "skip": "guarded"}
+                    plans.append(p)
+                    continue
+                k = keep_map.get(rel)
+                plans.append(plan_reset(rel, k if isinstance(k, list) else None))
+        todo = [p for p in plans if not p.get("skip")]
+        for p in todo:
+            if p.get("guarded") == "monitors" and p.get("state") != "missing" and not confirm_monitors:
+                raise Refused("monitors-confirm", p["rel"])
+            if p["rel"] in expect_map and expect_map[p["rel"]] != p["expect"]:
+                raise Refused("changed", p["rel"])
+        public = [{k: v for k, v in p.items() if k != "result"} for p in plans if p.get("skip") != "default"]
+        if dry or not todo:
+            return {"ok": True, "dry": dry, "plans": public, "written": [], "restore": None}
+        label = specs[0] if len(specs) == 1 else ", ".join(specs[:3])
+        res = checked_write("reset", label, [(p["rel"], p["result"], p["expect"]) for p in todo])
+        res["plans"] = public
+        return res
+
+
+def restore_healthy(rel, want=None, expect=None):
+    return restore_healthy_many([(rel, want, expect)])
+
+
+def restore_healthy_many(items):
+    """Put files back to their last healthy version (or the healthy version
+    `want`), all in one restore point. items: [(rel, want_sha, expect_sha)]."""
+    with Lock():
+        writes = []
+        newest = 0
+        for rel, want, expect in items:
+            if not valid_rel(rel) or not (rel.startswith("hypr/") or rel == "omarchy/shell.json"):
+                raise Refused("not-tracked", rel)
+            path = user_path(rel)
+            cur = file_sha(path)
+            hist = healthy_index().get(rel) or []
+            h = next((x for x in hist if x["sha"] == want), None) if want else last_healthy(rel, cur)
+            if not h:
+                raise Refused("no-healthy", rel)
+            if expect not in (None, "") and expect != cur:
+                raise Refused("changed", rel)
+            data = get_blob(h["sha"])
+            if data is None or sha(data) != h["sha"]:
+                raise Refused("no-healthy", rel)
+            writes.append((rel, data, cur))
+            newest = max(newest, h["ts"])
+        if not writes:
+            raise Refused("no-healthy")
+        res = checked_write("healthy", ", ".join(r for r, _, _ in writes), writes)
+        res["healthyTs"] = newest
+        return res
+
+
+def merge_update(rel, expect=None):
+    with Lock():
+        item, dflt, mine = classify(rel, deep=True)
+        if not item.get("stale") or mine is None:
+            raise Refused("not-stale", rel)
+        if expect is not None and expect != item["sha"]:
+            raise Refused("changed", rel)
+        olds = old_defaults(rel, deep=True)
+        base = next((d for l, d in olds if l == item["stale"]["base"]), None)
+        if base is None:
+            raise Refused("no-base", rel)
+        if item["state"] == "old-default":
+            data = dflt
+        else:
+            m = merge3(base, dflt, mine)
+            if m is None:
+                raise Refused("no-merge-tool", rel)
+            data, conflicts = m
+            if conflicts:
+                raise Refused("conflicts", rel)
+        if data == mine:
+            raise Refused("nothing-to-merge", rel)
+        return checked_write("merge", rel, [(rel, data, item["sha"])])
+
+
+def move_extra(rel, expect=None):
+    ex, _ = extras()
+    match = next((x for x in ex if x["rel"] == rel), None)
+    if not match:
+        raise Refused("not-extra", rel)
+    with Lock():
+        cur = file_sha(user_path(rel))
+        if expect is not None and expect != cur:
+            raise Refused("changed", rel)
+        tx = Transaction("move", rel, bak=False)
+        dest = os.path.join(STATE, "moved", tx.id, rel)
+        tx.remove(rel, cur, dest)
+        return {"ok": True, "restore": tx.done(), "moved": rel, "to": os.path.relpath(dest, HOME)}
+
+
+def healthy_list(rel):
+    if not valid_rel(rel):
+        raise Refused("invalid-path", rel)
+    try:
+        cur = file_sha(user_path(rel))
+    except Refused:
+        cur = ""
+    return {"ok": True, "rel": rel, "current": cur,
+            "versions": [dict(h, current=h["sha"] == cur) for h in healthy_index().get(rel) or []]}
+
+
+# ---------------------------------------------------------------- opening a file at a line
+
+def editor_command(path, line):
+    """The editor Omarchy uses (~/.local/state/omarchy/defaults/editor, the
+    file omarchy-launch-editor reads), opened at the line where it can be."""
+    ed = "nvim"
+    try:
+        with open(os.path.join(XDG_STATE, "omarchy", "defaults", "editor")) as f:
+            ed = (f.readline().strip() or "nvim")
+    except OSError:
+        pass
+    name = os.path.basename(ed)
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,40}", name) or not which(name):
+        name = "nvim" if which("nvim") else ""
+    ln = max(1, int(line or 1))
+    if name in ("nvim", "vim", "vi", "nano"):
+        inner = [name, "+%d" % ln, path]
+    elif name in ("hx", "helix", "micro"):
+        inner = [name, "%s:%d" % (path, ln)]
+    elif name in ("code", "code-insiders", "codium", "cursor"):
+        return ["setsid", "uwsm-app", "--", name, "--goto", "%s:%d" % (path, ln)]
+    elif name in ("zed", "zeditor"):
+        return ["setsid", "uwsm-app", "--", name, "%s:%d" % (path, ln)]
+    elif name and name != "plain":
+        return ["omarchy-launch-editor", path]
+    else:
+        return ["omarchy-launch-editor", path]
+    if which("omarchy-launch-tui"):
+        return ["omarchy-launch-tui"] + inner
+    return ["xdg-terminal-exec", "-e"] + inner
+
+
+def open_at(rel, line):
+    path = user_path(rel)
+    if not os.path.isfile(path):
+        raise Refused("missing", rel)
+    cmd = editor_command(path, line)
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        raise Refused("no-editor", rel)
+    return {"ok": True, "cmd": cmd[0]}
+
+
+def install_cli():
+    target = os.path.realpath(__file__)
+    d = os.path.join(HOME, ".local", "bin")
+    link = os.path.join(d, "config-guard")
+    ensure_dir(d, 0o755)
+    if os.path.lexists(link):
+        if not os.path.islink(link) or os.path.basename(os.readlink(link)) != "guard":
+            raise Refused("exists", "~/.local/bin/config-guard")
+        os.unlink(link)
+    os.symlink(target, link)
+    return {"ok": True, "path": "~/.local/bin/config-guard"}
+
+
+# ---------------------------------------------------------------- the terminal (works when Hyprland won't start)
+
+class C:
+    on = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+    @staticmethod
+    def w(code, s):
+        return "\033[%sm%s\033[0m" % (code, s) if C.on else s
+
+
+def red(s): return C.w("31", s)
+def green(s): return C.w("32", s)
+def amber(s): return C.w("33", s)
+def dim(s): return C.w("2", s)
+def bold(s): return C.w("1", s)
+
+
+STATE_WORDS = {"default": "default", "customized": "changed", "missing": "missing", "old-default": "older default",
+               "linked": "symlink (skipped)", "app-owned": "the app's own (skipped)", "whitespace": "spacing only",
+               "large": "too large to compare", "blocked": "blocked", "unreadable": "unreadable"}
+
+EXPLAIN_EN = {
+    "syntax": "Lua couldn't read this file: a bracket, quote, comma or `end` is missing or extra around this line{near}.",
+    "nil-call": "This line calls `{name}`, which doesn't exist. Usually a typo, or a name an Omarchy or Hyprland update changed.",
+    "nil-index": "This line uses `{name}` before it exists (a typo, or a missing require).",
+    "unknown-option": "Hyprland has no option `{name}`. It was misspelled, or renamed or removed by a Hyprland update.",
+    "bad-value": "The value given for `{name}` isn't one Hyprland accepts.",
+    "key": "Hyprland doesn't know the key `{name}`.",
+    "missing-module": "Lua can't find `{name}`: the file is missing or the name in require() is misspelled.",
+    "dispatcher": "This binding's action isn't something Hyprland can run (a misspelled dispatcher or a wrong argument).",
+    "type": "A value of the wrong kind was passed{name_to}.",
+    "timeout": "Part of the config took too long (often a slow command right after boot). Usually passes on its own.",
+    "legacy": "An old hyprland.conf-style error. Omarchy now reads hyprland.lua.",
+    "other": "Hyprland reported a problem here.",
+}
+
+
+def explain_en(ex):
+    t = EXPLAIN_EN.get(ex.get("kind"), EXPLAIN_EN["other"])
+    s = t.format(name=ex.get("name") or "?", near=(" (near " + ex["near"] + ")") if ex.get("near") else "",
+                 name_to=(" to `" + ex["name"] + "`") if ex.get("name") else "")
+    if ex.get("suggest"):
+        s += " Did you mean `%s`?" % ex["suggest"]
+    return s
+
+
+def when(ts):
+    if not ts:
+        return "?"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def print_diff(lines, indent="    "):
+    for d in lines:
+        t, s = d["t"], d["s"]
+        if t == "+":
+            print(indent + green("+ " + s))
+        elif t == "-":
+            print(indent + red("- " + s))
+        elif t == "@":
+            print(indent + dim(s))
+        elif t == "…":
+            print(indent + dim("…"))
+        else:
+            print(indent + dim("  " + s))
+
+
+def doctor(args):
+    print(bold("Config Guard") + dim("  " + VERSION + "  ·  Omarchy " + omarchy_version()))
+    root, kind, rels = shipped()
+    if not root:
+        print(red("Omarchy's shipped configs aren't here ($OMARCHY_PATH/config and /etc/skel/.config are both missing)."))
+        return 1
+    h = health(record=True)
+    print()
+    if h["mode"] == "none":
+        print(amber("Hyprland can't be asked from here (no hyprctl session and no Hyprland binary)."))
+    elif not h["hyprland"]["errors"]:
+        print(green("✓ Hyprland config loads with no errors") + dim("  (" + ("live" if h["mode"] == "live" else "Hyprland --verify-config") + ")"))
+    else:
+        print(red("✗ Hyprland config has %d error%s" % (len(h["hyprland"]["errors"]), "" if len(h["hyprland"]["errors"]) == 1 else "s")))
+        for e in h["hyprland"]["errors"]:
+            where = ("~/.config/" + e["rel"]) if e.get("owner") == "user" and e.get("rel") else (e.get("rel") or "")
+            print()
+            print("  " + bold(where + (":%d" % e["line"] if e.get("line") else "")))
+            print("  " + explain_en(e["explain"]))
+            print("  " + dim(e["raw"]))
+            for c in e.get("code") or []:
+                print("    " + (red("%4d ▶ " % c["n"]) if c["hit"] else dim("%4d   " % c["n"])) + c["s"])
+            if e.get("unchanged"):
+                print("  " + amber("This file is unchanged since Hyprland last loaded it cleanly: the cause is elsewhere (an update, or another file)."))
+            if e.get("healthy"):
+                print("  " + dim("Last healthy version: " + when(e["healthy"]["ts"]) + ". Since then:"))
+                print_diff(e["healthy"]["diff"][:40])
+                print("  → " + bold("config-guard healthy-restore " + e["rel"]))
+            elif e.get("missing"):
+                print("  → " + bold("config-guard reset " + e["rel"]))
+    sh = h["shell"]
+    if not sh["ok"]:
+        print()
+        print(red("✗ ~/.config/omarchy/shell.json can't be used") + dim("  (the shell falls back to defaults and won't save bar changes)"))
+        if sh.get("msg"):
+            print("  " + dim(sh["msg"]))
+        print("  → " + bold("config-guard healthy-restore omarchy/shell.json") + dim("  or  ") + bold("config-guard reset omarchy/shell.json"))
+    for d in h.get("deprecated") or []:
+        print(amber("! deprecated: ") + d)
+    for d in h.get("duplicates") or []:
+        print(amber("! %s%s does %d things: %s" % (d["mods"] + " + " if d["mods"] else "", d["key"], len(d["what"]), "; ".join(d["what"]))))
+    doc = scan()
+    print()
+    changed = [f for a in doc["apps"] for f in a["files"] if f["state"] in ("customized", "old-default", "missing", "whitespace")]
+    if not changed:
+        print(green("✓ Every shipped config matches Omarchy's default"))
+    else:
+        print(bold("Your configs that differ from Omarchy's defaults:"))
+        for f in changed:
+            extra = ""
+            if f["state"] == "customized":
+                extra = dim(" +%d −%d" % (f["added"], f["removed"]))
+            if f.get("stale"):
+                extra += amber("  · Omarchy changed this default since your copy")
+            if f.get("guarded"):
+                extra += amber("  · monitors: reset only on its own")
+            print("  %-42s %s%s" % (f["rel"], STATE_WORDS.get(f["state"], f["state"]), extra))
+    rp = [r for r in doc["restore"] if not r["undone"]]
+    if rp:
+        print()
+        print(dim("Last change by Config Guard: %s %s (%s)  →  config-guard undo" % (rp[0]["action"], rp[0]["label"], when(rp[0]["time"]))))
+    print()
+    print(dim("config-guard status | diff <file> | reset <file|app|all> | undo | healthy-restore <file> | history <file>"))
+    return 0 if not h["hyprland"]["errors"] and sh["ok"] else 2
+
+
+def ask(q):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(q + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def cli_status(args):
+    doc = scan()
+    for a in doc["apps"]:
+        rows = [f for f in a["files"] if f["state"] != "default"]
+        print(bold(a["id"]) + dim("  %d file%s" % (len(a["files"]), "" if len(a["files"]) == 1 else "s")))
+        for f in a["files"]:
+            mark = green("✓") if f["state"] == "default" else amber("•") if f["state"] in ("customized", "whitespace", "old-default") else dim("-")
+            if f["state"] == "missing":
+                mark = red("✗")
+            print("  %s %-44s %s" % (mark, f["rel"], STATE_WORDS.get(f["state"], f["state"]) +
+                                      (dim(" +%d −%d" % (f["added"], f["removed"])) if f["state"] == "customized" else "") +
+                                      (amber(" · Omarchy moved this default") if f.get("stale") else "")))
+        for x in a["extras"]:
+            print("  %s %-44s %s" % (dim("+"), x["rel"], dim("yours (not shipped by Omarchy; never touched)")))
+        del rows
+    if doc["backups"]:
+        print(dim("%d old backup file%s (*.bak.*) beside your configs." % (doc["backups"], "" if doc["backups"] == 1 else "s")))
+    return 0
+
+
+def cli_diff(args):
+    if not args:
+        print("usage: config-guard diff <file>")
+        return 1
+    d = file_detail(args[0])
+    f = d["file"]
+    print(bold(f["rel"]) + "  " + STATE_WORDS.get(f["state"], f["state"]))
+    print_diff(d["diff"])
+    if d.get("three"):
+        t = d["three"]
+        print()
+        print(amber("Omarchy changed this default since your copy (your copy is based on %s):" % t["base"]))
+        print_diff(t["omarchy"][:60])
+        if t["mergeable"]:
+            print("  → " + bold("config-guard merge " + f["rel"]) + dim("  (adds Omarchy's change to your copy, no conflicts)"))
+    for c in d["changes"]:
+        tag = {"secret": " (secret: always kept)", "personal": " (your identity: always kept)",
+               "setting": " (an Omarchy setting: kept unless you choose)", "layout": " (bar layout/plugins: kept unless you choose)"}.get(c["why"], "")
+        print(dim("  change %d%s: %s" % (c["id"], tag, c["summary"])))
+    return 0
+
+
+def cli_reset(args):
+    keep = None
+    yes = "--yes" in args
+    dry = "--dry-run" in args
+    confirm_mon = "--confirm-monitors" in args
+    specs = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--keep" and i + 1 < len(args):
+            keep = [int(x) for x in args[i + 1].split(",") if x.strip().isdigit()]
+            i += 2
+            continue
+        if not a.startswith("--"):
+            specs.append(a)
+        i += 1
+    if not specs:
+        print("usage: config-guard reset <file|app|all> [--keep 0,2] [--dry-run] [--yes]")
+        return 1
+    keep_map = {specs[0]: keep} if keep is not None and len(specs) == 1 else {}
+    plan = do_reset(specs, keep_map, dry=True, confirm_monitors=True)
+    todo = [p for p in plan["plans"] if not p.get("skip")]
+    for p in plan["plans"]:
+        if p.get("skip") in ("guarded",):
+            print(amber("skipped %s: reset monitors.lua on its own (config-guard reset hypr/monitors.lua)" % p["rel"]))
+        elif p.get("skip") == "keep-unsafe":
+            print(red("skipped %s: keeping those changes would not leave valid code; reset it whole or keep other changes" % p["rel"]))
+    if not todo:
+        print(green("Nothing to reset."))
+        return 0
+    for p in todo:
+        print(bold(p["rel"]) + (dim("  keeping changes " + ",".join(map(str, p["kept"]))) if p["kept"] else ""))
+        print_diff(p["diff"][:80])
+    if dry:
+        return 0
+    if any(p.get("guarded") == "monitors" and p.get("state") != "missing" for p in todo):
+        print(amber("monitors.lua decides how your screens are set up. A wrong layout can leave a screen dark until you undo."))
+        if not (confirm_mon or ask("Reset monitors.lua too?")):
+            return 1
+    if not yes and not ask("Reset %d file%s? A restore point is taken first." % (len(todo), "" if len(todo) == 1 else "s")):
+        print("Nothing changed.")
+        return 1
+    res = do_reset(specs, keep_map, {p["rel"]: p["expect"] for p in todo}, confirm_monitors=True)
+    return report_write(res)
+
+
+def report_write(res):
+    if res.get("ok"):
+        print(green("✓ Done.") + dim("  Restore point %s  ·  undo: config-guard undo" % res.get("restore")))
+        for b in res.get("baks") or []:
+            print(dim("  backup: ~/.config/" + b))
+        if res.get("verified") == "none" and any(r.startswith("hypr/") for r in res.get("written", [])):
+            print(dim("  (Hyprland couldn't be asked to check the result here.)"))
+        return 0
+    print(red("✗ Hyprland refused the result, so nothing was changed:"))
+    for e in res.get("errors") or []:
+        print("  " + e)
+    return 2
+
+
+def cli_history(args):
+    if not args:
+        print("usage: config-guard history <file>")
+        return 1
+    h = healthy_list(args[0])
+    if not h["versions"]:
+        print("No healthy versions of %s yet." % args[0])
+    for v in h["versions"]:
+        print("  %s  %s%s" % (when(v["ts"]), v["sha"][:10], green("  (current)") if v["current"] else ""))
+    return 0
+
+
+def main(argv):
+    cmd = argv[0] if argv else "doctor"
+    args = argv[1:]
+    js = lambda o: out(o) or 0
+    try:
+        if cmd in ("doctor", "--report"):
+            return doctor(args)
+        if cmd == "status":
+            return cli_status(args)
+        if cmd == "diff":
+            return cli_diff(args)
+        if cmd == "history":
+            return cli_history(args)
+        if cmd == "reset" and "--json" not in args:
+            return cli_reset(args)
+        if cmd == "undo" and "--json" not in args:
+            res = undo(next((a for a in args if not a.startswith("--")), None), force="--force" in args)
+            print(green("✓ Undone: ") + ", ".join(res["files"]) + dim("  (this can be undone too: config-guard undo)"))
+            return 0
+        if cmd == "healthy-restore" and "--json" not in args:
+            rels = [a for a in args if not a.startswith("--")]
+            if not rels:
+                print("usage: config-guard healthy-restore <file> [<file>...]")
+                return 1
+            return report_write(restore_healthy_many([(r, None, None) for r in rels]))
+        if cmd == "merge" and "--json" not in args:
+            if not args:
+                print("usage: config-guard merge <file>")
+                return 1
+            return report_write(merge_update(args[0]))
+        # JSON commands, for the shell service
+        if cmd == "scan":
+            return js(scan())
+        if cmd == "state":
+            return js(scan(record=False))
+        if cmd == "health":
+            return js(health())
+        if cmd == "file":
+            return js(file_detail(args[0], deep="--shallow" not in args))
+        if cmd == "preview":
+            keep = json.loads(args[1]) if len(args) > 1 else None
+            p = plan_reset(args[0], keep if isinstance(keep, list) else None)
+            p.pop("result", None)
+            return js(dict(p, ok=True))
+        if cmd == "reset":
+            # reset --json <specs-json> <keep-json> <expect-json> [--confirm-monitors]
+            specs = json.loads(args[1])
+            keep = json.loads(args[2]) if len(args) > 2 else {}
+            expect = json.loads(args[3]) if len(args) > 3 else {}
+            if not isinstance(specs, list) or not all(isinstance(x, str) for x in specs):
+                raise Refused("bad-args")
+            return js(do_reset(specs, keep if isinstance(keep, dict) else {}, expect if isinstance(expect, dict) else {},
+                               confirm_monitors="--confirm-monitors" in args))
+        if cmd == "undo":
+            rid = next((a for a in args if not a.startswith("--")), None)
+            return js(undo(rid))
+        if cmd == "healthy-restore" and "--many" in args:
+            items = json.loads(args[args.index("--many") + 1])
+            if not isinstance(items, dict) or not items:
+                raise Refused("bad-args")
+            return js(restore_healthy_many([(str(r), None, str(c) if c else None) for r, c in items.items()]))
+        if cmd == "healthy-restore":
+            rel = next(a for a in args if not a.startswith("--"))
+            exp = args[args.index("--expect") + 1] if "--expect" in args else None
+            want = args[args.index("--sha") + 1] if "--sha" in args else None
+            return js(restore_healthy(rel, want, exp))
+        if cmd == "healthy":
+            return js(healthy_list(args[0]))
+        if cmd == "merge":
+            rel = next(a for a in args if not a.startswith("--"))
+            exp = args[args.index("--expect") + 1] if "--expect" in args else None
+            return js(merge_update(rel, exp))
+        if cmd == "move-extra":
+            exp = args[args.index("--expect") + 1] if "--expect" in args else None
+            return js(move_extra(args[0], exp))
+        if cmd == "open":
+            return js(open_at(args[0], int(args[1]) if len(args) > 1 and args[1].isdigit() else 1))
+        if cmd == "open-view":
+            # a notification's click: ask the panel for the view, then open it
+            view = args[0] if args and args[0] in VIEWS else "health"
+            run(["omarchy-shell", "-q", PLUGIN_ID, "show", view], timeout=5)
+            run(["omarchy-shell", "-q", "shell", "summon", PLUGIN_ID], timeout=5)
+            return js({"ok": True, "view": view})
+        if cmd == "install-cli":
+            return js(install_cli())
+        if cmd == "restore-points":
+            return js({"ok": True, "restore": restore_list()})
+        if cmd == "selftest":
+            return selftest()
+        if cmd in ("-h", "--help", "help"):
+            print(__doc__.strip())
+            print("\ncommands: doctor (default) | status | diff <file> | reset <file|app|all> [--keep ids] [--dry-run] [--yes]\n"
+                  "          undo [id] [--force] | healthy-restore <file> | history <file> | merge <file>")
+            return 0
+        if cmd in ("--version", "version"):
+            print(VERSION)
+            return 0
+    except Refused as e:
+        if "--json" in args or cmd in ("scan", "state", "health", "file", "preview", "healthy", "move-extra", "open",
+                                         "install-cli", "restore-points"):
+            return js({"ok": False, "error": e.code, "detail": str(e.detail)[:200]})
+        print(red("Refused: ") + REFUSED_EN.get(e.code, e.code) + (dim("  (" + str(e.detail) + ")") if e.detail else ""))
+        return 3
+    except (IndexError, ValueError) as e:
+        if cmd in ("scan", "state", "health", "file", "preview", "reset", "undo", "healthy", "healthy-restore", "merge",
+                   "move-extra", "open"):
+            return js({"ok": False, "error": "bad-args", "detail": str(e)[:200]})
+        print("bad arguments: %s" % e)
+        return 1
+    print("unknown command: %s (config-guard help)" % cmd)
+    return 1
+
+
+REFUSED_EN = {
+    "changed": "the file changed since you looked at it; look again before resetting",
+    "linked": "it is a symlink (yours or a theme's); Config Guard never writes through links",
+    "monitors-confirm": "monitors.lua needs an explicit yes (--confirm-monitors)",
+    "nothing-to-undo": "there is nothing to undo",
+    "not-shipped": "Omarchy doesn't ship that file",
+    "no-healthy": "there is no earlier healthy version of that file",
+    "invalid-path": "that path isn't allowed",
+    "busy": "another Config Guard is writing right now",
+    "conflicts": "Omarchy's change and yours touch the same lines; merge it by hand",
+    "already-undone": "that restore point was already undone",
+    "not-stale": "Omarchy hasn't changed this default since your copy, so there is nothing to merge",
+    "nothing-to-merge": "your copy already has Omarchy's change",
+    "no-base": "Config Guard can't find the older default your copy was based on",
+    "no-merge-tool": "git isn't installed, so the change can't be merged here",
+    "not-tracked": "Config Guard has no record of that file",
+    "not-extra": "that file isn't one of your own extra files",
+    "missing": "that file doesn't exist",
+    "no-editor": "no editor was found to open it",
+    "exists": "another file is already there; it was left alone",
+    "no-restore-point": "there is no such restore point",
+    "restore-point-damaged": "that restore point is damaged, so nothing was changed",
+    "not-a-dir": "a folder on that path is a file",
+    "outside": "that path is outside ~/.config",
+    "unreadable": "that file can't be read",
+    "bad-args": "bad arguments",
+}
+
+
+def selftest():
+    """Quick checks of the pure parts, with no files touched."""
+    ok = True
+    u, good = lua_units('o.bind("A", "B", {\n  x = 1,\n})\n-- c\n\nlocal t = "a" ..\n  "b"\nif x then\n y()\nend\n')
+    ok &= good and u[0] == (0, 2) and (5, 6) in u and (7, 9) in u
+    _, bad = lua_units('hl.config({ general = {\n')
+    ok &= not bad
+    p = parse_error({"raw": 'require("hypr.bindings"): /home/x/.config/hypr/bindings.lua:12: unexpected symbol near \'o\'', "trace": []})
+    ok &= p["line"] == 12 and p["module"] == "hypr.bindings"
+    ok &= explain({"msg": "attempt to call a nil value (field 'bnd')"}, 'o.bnd("SUPER + A", nil, "x")')["name"] == "o.bnd"
+    ok &= added_errors(["a", "b"], ["b", "b", "c"]) == ["b", "c"]
+    ok &= valid_rel("hypr/bindings.lua") and not valid_rel("../x") and not valid_rel("/etc/passwd") and not valid_rel("a/../b")
+    print("selftest " + ("ok" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
